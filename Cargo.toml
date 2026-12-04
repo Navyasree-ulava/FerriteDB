@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bench/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/your-org/ferritedb"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+ferrite-core = { path = "crates/ferrite-core" }
+ferrite-wal = { path = "crates/ferrite-wal" }
+ferrite-memtable = { path = "crates/ferrite-memtable" }
+ferrite-sstable = { path = "crates/ferrite-sstable" }
+ferrite-cache = { path = "crates/ferrite-cache" }
+ferrite-lsm = { path = "crates/ferrite-lsm" }
+ferritedb = { path = "crates/ferritedb" }
+
+# Benchmark harness. Comparison engines live only in bench/ and are never
+# linked into the engine crates.
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hdrhistogram = { version = "7.5", default-features = false }
+criterion = "0.8"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+debug = "line-tables-only" # keep symbols for profilers (perf, samply)
+lto = "thin"
+codegen-units = 1
+
+# `cargo bench` inherits release; kept explicit so profiling builds match.
+[profile.bench]
+inherits = "release"
+
+[profile.profiling]
+inherits = "release"
+debug = true

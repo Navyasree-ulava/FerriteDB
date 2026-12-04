@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+# Local benchmark scratch data (published results go in bench-results/)
+/bench-data/
+*.profraw
+perf.data*
+flamegraph*.svg
+.vscode/
+.idea/
