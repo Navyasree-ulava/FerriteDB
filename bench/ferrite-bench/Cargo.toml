@@ -1,0 +1,41 @@
+[package]
+name = "ferrite-bench"
+description = "Reproducible benchmark harness comparing FerriteDB with other embedded engines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["redb", "sled"]
+# RocksDB builds a large C++ library and needs a C++ toolchain plus libclang,
+# so it is opt-in: `cargo run -p ferrite-bench --release --features rocksdb`.
+rocksdb = ["dep:rocksdb"]
+redb = ["dep:redb"]
+sled = ["dep:sled"]
+
+[dependencies]
+ferrite-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hdrhistogram.workspace = true
+tempfile.workspace = true
+
+# Comparison engines. Only this crate depends on them.
+redb = { version = "5", optional = true }
+# sled 0.34 is the latest stable release (1.0 is still alpha).
+sled = { version = "0.34", optional = true }
+rocksdb = { version = "0.25", optional = true, default-features = false, features = ["lz4", "bindgen-runtime"] }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "micro"
+harness = false
+
+[lints]
+workspace = true

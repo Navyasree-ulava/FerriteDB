@@ -1,0 +1,98 @@
+//! `ferrite-bench`: run one engine on one workload and report the results.
+//!
+//! Run each engine in its own process (one invocation per engine/workload),
+//! so peak-RSS numbers are not polluted by an earlier run.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use clap::Parser;
+use ferrite_bench::runner::{self, RunConfig};
+use ferrite_bench::workload::Workload;
+use ferrite_bench::{BenchResult, Durability, engines};
+
+#[derive(Debug, Parser)]
+#[command(version, about = "Reproducible key-value engine benchmarks")]
+struct Cli {
+    /// Engine to benchmark (see --list-engines).
+    #[arg(long, default_value = "btreemap")]
+    engine: String,
+
+    /// Workload to run.
+    #[arg(long, value_enum, default_value = "fillrandom")]
+    workload: Workload,
+
+    /// Keys to preload, or the key space for fill workloads.
+    #[arg(short = 'n', long, default_value_t = 1_000_000)]
+    num_keys: u64,
+
+    /// Timed operations (defaults to --num-keys).
+    #[arg(long)]
+    ops: Option<u64>,
+
+    /// Value size in bytes.
+    #[arg(long, default_value_t = 100)]
+    value_size: usize,
+
+    /// Durability for timed writes.
+    #[arg(long, value_enum, default_value = "sync")]
+    durability: Durability,
+
+    /// Seed for the operation sequence and value bytes.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    /// Maximum keys per scan.
+    #[arg(long, default_value_t = 100)]
+    scan_len: usize,
+
+    /// Where to create the data directory. Use the disk you mean to measure;
+    /// avoid tmpfs-backed paths such as /tmp on many Linux systems.
+    #[arg(long, default_value = "bench-data")]
+    data_dir: PathBuf,
+
+    /// Append the JSON report as one line to this file.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+
+    /// Keep the data directory after the run.
+    #[arg(long)]
+    keep_data: bool,
+
+    /// List compiled-in engines and exit.
+    #[arg(long)]
+    list_engines: bool,
+}
+
+fn main() -> BenchResult<()> {
+    let cli = Cli::parse();
+
+    if cli.list_engines {
+        for e in engines::available() {
+            println!("{:<10} {}", e.name, e.description);
+        }
+        return Ok(());
+    }
+
+    let cfg = RunConfig {
+        engine: cli.engine,
+        workload: cli.workload,
+        num_keys: cli.num_keys,
+        ops: cli.ops.unwrap_or(cli.num_keys),
+        value_size: cli.value_size,
+        durability: cli.durability,
+        seed: cli.seed,
+        scan_len: cli.scan_len,
+        data_root: cli.data_dir,
+        keep_data: cli.keep_data,
+    };
+    let report = runner::run(&cfg)?;
+    print!("{}", report.to_text());
+
+    if let Some(path) = cli.json_out {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        writeln!(f, "{}", serde_json::to_string(&report)?)?;
+        eprintln!("appended JSON report to {}", path.display());
+    }
+    Ok(())
+}
