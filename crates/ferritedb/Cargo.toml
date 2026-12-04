@@ -1,0 +1,16 @@
+[package]
+name = "ferritedb"
+description = "FerriteDB: an embedded LSM-tree key-value store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-lsm.workspace = true
+
+[lints]
+workspace = true

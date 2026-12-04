@@ -1,0 +1,55 @@
+//! Database configuration.
+
+/// When a write is acknowledged relative to it reaching stable storage.
+///
+/// Benchmarks must always report which mode they used: comparing a synced
+/// engine against an unsynced one is the most common way benchmark results
+/// end up meaningless.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Durability {
+    /// `fsync` the WAL before acknowledging each write (or write group).
+    /// Survives power loss.
+    #[default]
+    Sync,
+    /// Write to the OS page cache before acknowledging. Survives a process
+    /// crash, but not power loss or a kernel panic.
+    Buffered,
+    /// Skip the WAL entirely. Unflushed writes are lost on any crash. For
+    /// bulk loads that can be redone.
+    None,
+}
+
+/// Options for opening a database.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Options {
+    /// Create the database directory if it does not exist.
+    pub create_if_missing: bool,
+    /// Fail if the database already exists.
+    pub error_if_exists: bool,
+    /// Default durability for writes.
+    pub durability: Durability,
+    /// Memtable size that triggers a flush to L0, in bytes.
+    pub write_buffer_size: usize,
+    /// Target uncompressed SSTable data block size, in bytes.
+    pub block_size: usize,
+    /// Bloom filter bits per key; 0 disables filters. 10 gives about a 1%
+    /// false-positive rate.
+    pub bloom_bits_per_key: u32,
+    /// Block cache capacity in bytes.
+    pub block_cache_bytes: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            create_if_missing: true,
+            error_if_exists: false,
+            durability: Durability::Sync,
+            write_buffer_size: 64 * 1024 * 1024,
+            block_size: 4 * 1024,
+            bloom_bits_per_key: 10,
+            block_cache_bytes: 64 * 1024 * 1024,
+        }
+    }
+}

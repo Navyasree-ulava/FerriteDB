@@ -1,0 +1,19 @@
+[package]
+name = "ferrite-lsm"
+description = "FerriteDB LSM-tree: versions, manifest, flush, compaction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-wal.workspace = true
+ferrite-memtable.workspace = true
+ferrite-sstable.workspace = true
+ferrite-cache.workspace = true
+
+[lints]
+workspace = true

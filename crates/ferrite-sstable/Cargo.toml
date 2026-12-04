@@ -1,0 +1,15 @@
+[package]
+name = "ferrite-sstable"
+description = "FerriteDB sorted string table format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+
+[lints]
+workspace = true
