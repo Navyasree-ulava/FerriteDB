@@ -1,0 +1,193 @@
+# FerriteDB architecture
+
+FerriteDB is an embedded, ordered key-value store built on a log-structured
+merge tree (LSM-tree). This document describes the target design; the
+[roadmap](ROADMAP.md) says which parts exist today.
+
+Why an LSM-tree rather than a B-tree: see [ADR 0001](adr/0001-lsm-core.md).
+
+## Overview
+
+```
+        put / delete / write(batch)                  get / scan
+                    │                                    │
+           ┌────────▼────────┐                  ┌────────▼─────────┐
+           │  write queue    │                  │  SuperVersion    │  Arc swapped atomically;
+           │  (group commit) │                  │  {mem, imms, v}  │  readers never block writers
+           └────────┬────────┘                  └────────┬─────────┘
+          1. WAL append (+fsync)                 merge iterator, newest first:
+          2. memtable insert                       memtable → immutables → L0 → L1 … L6
+           ┌────────▼────────┐                           │
+           │    memtable     │  arena skiplist  ┌────────▼─────────┐
+           └────────┬────────┘                  │  table reader    │ bloom → index → cache → disk
+              full: freeze                      └──────────────────┘
+           ┌────────▼────────┐
+           │ immutable memtables │── flush (bg) ──► L0 SSTables
+           └─────────────────┘                        │
+                                         ┌────────────▼────────────┐
+                                         │ leveled compaction (bg) │
+                                         └────────────┬────────────┘
+                                      MANIFEST (version edits) + CURRENT
+```
+
+## Data model and keys
+
+* Keys and values are arbitrary byte strings; keys sort bytewise.
+* Every write gets a 56-bit **sequence number**. Stored entries are keyed by
+  an **internal key** (`user_key ‖ fixed64(seqno << 8 | kind)`), ordered by
+  user key ascending, then sequence number descending
+  (`ferrite-core/src/key.rs`).
+* A delete writes a **tombstone** (`kind = Delete`). It is removed only by a
+  compaction into the bottom level, once no snapshot can still see what it
+  hides.
+
+## MVCC and snapshots
+
+A snapshot is a sequence number. A read at snapshot `s` ignores entries with
+`seqno > s` and returns the first remaining version of the key. Because
+versions are just differently-keyed entries, MVCC needs no version chains and
+no separate undo store. The cost is that compaction must keep every version
+some live snapshot can see; the engine tracks the oldest live snapshot to
+bound this.
+
+Atomic multi-key writes (`WriteBatch`) take a contiguous range of sequence
+numbers and are published together, by advancing the visible sequence number
+once the whole batch is in the memtable. Optimistic transactions (Phase 4)
+build on this: read at a snapshot, then validate at commit that no key read
+was written after the snapshot.
+
+## Write path
+
+1. The caller's batch joins the **write queue**. The writer at the head
+   becomes the leader and gathers the batches queued behind it (group commit).
+2. The leader appends the group to the **WAL** as one record and, under
+   `Durability::Sync`, issues one `fsync` for the whole group.
+3. Batches are inserted into the active **memtable**.
+4. The visible sequence number advances and the writers are released.
+
+When the memtable exceeds `write_buffer_size` it becomes immutable, a new
+memtable and WAL segment are started, and a background thread flushes it to
+an L0 SSTable. If flushes or compactions fall behind, writers are slowed and
+then stopped (**write stalls**) so memory and L0 file counts stay bounded.
+Phase 5 replaces abrupt stalls with smooth rate limiting to protect p99
+write latency.
+
+### WAL format
+
+The LevelDB record format: 32 KiB blocks, records split into fragments that
+never cross a block boundary, each fragment carrying a masked CRC32C, a
+length and a type (`Full`/`First`/`Middle`/`Last`). A torn write damages at
+most the tail of one block. `RecoveryMode` decides whether a damaged tail is
+tolerated (default), any damage is fatal, or damage is skipped (salvage).
+
+## Read path
+
+`get(key)` checks, newest to oldest, until it finds the key:
+
+1. active memtable, then immutable memtables;
+2. every L0 table whose key range covers the key (L0 tables can overlap);
+3. at most one table per level L1-L6 (non-overlapping within a level),
+   found by binary search on table boundaries.
+
+For each SSTable: the **bloom filter** rules out most tables that do not hold
+the key; otherwise the **index block** locates the data block, which comes
+from the **block cache** or disk.
+
+Scans build a **merging iterator** over the same sources, hiding shadowed
+versions and tombstones.
+
+Readers take no locks on the hot path. The set of memtables and the current
+`Version` (list of live SSTables per level) are bundled in a reference-counted
+`SuperVersion`, swapped atomically whenever a flush or compaction finishes. A
+reader clones the `Arc` once and works from that consistent view.
+
+## SSTable format
+
+```
+[data block]* [filter block] [metaindex block] [index block] [footer]
+```
+
+* **Data blocks** (~4 KiB): entries with shared-prefix compression; a restart
+  point (full key) every 16 entries enables binary search inside the block.
+* **Filter block**: bloom filter over user keys, ~10 bits/key (~1% false
+  positives). Partitioned filters for very large tables come in Phase 5.
+* **Index block**: a separator key per data block mapping to its
+  `BlockHandle` (offset, size).
+* **Footer**: handles of the metaindex and index blocks, format version,
+  magic `FERRITE1`.
+* Each block ends with a compression byte and a masked CRC32C.
+
+## Compaction
+
+**Leveled compaction**: L0 holds freshly flushed, overlapping tables. Each
+level Ln (n ≥ 1) is a sorted run of non-overlapping tables with a size target
+10× the previous level. When a level exceeds its target, a table is merged
+into the overlapping tables of the next level.
+
+Write amplification is tracked per level (bytes compacted out / bytes
+compacted in) and reported by the benchmark harness, because cutting it is
+one of the target wins (see [ROADMAP](ROADMAP.md#target-workloads)).
+
+Planned options: tiered/universal compaction for write-heavy loads, and
+**key-value separation** (WiscKey) in Phase 5, where large values live in an
+append-only value log and the tree stores only pointers, so compaction stops
+rewriting large values.
+
+## Manifest and recovery
+
+The **MANIFEST** is a log of `VersionEdit`s (tables added/removed per level,
+next file number, last sequence number, log number). `CURRENT` names the live
+MANIFEST and is replaced with write-to-temp, fsync, rename, fsync-directory.
+
+Recovery on open:
+
+1. Read `CURRENT`, replay the MANIFEST into a `Version`.
+2. Replay every WAL segment at or after the recorded log number into a fresh
+   memtable, honoring `RecoveryMode`.
+3. Flush the recovered memtable, write a new MANIFEST, delete obsolete files
+   (only files FerriteDB recognizes, via `ferrite-lsm/src/filename.rs`).
+
+The durability contract every step relies on is spelled out in
+`ferrite-core/src/fs.rs`: data counts as durable only after `sync`, and a
+file name only after `sync_dir` on its directory. `MemFs` simulates a power
+loss under exactly those rules, which is how recovery is tested.
+
+## Concurrency model
+
+| Component | Readers | Writers |
+|---|---|---|
+| memtable skiplist | lock-free (`Acquire` loads) | CAS-linked inserts |
+| SuperVersion | `Arc` clone via atomic swap | swapped by flush/compaction |
+| WAL | n/a | one leader per write group |
+| block cache | sharded locks | sharded locks |
+| flush / compaction | n/a | background threads |
+
+## Extensibility toward SQL
+
+The storage engine stays a sorted byte-string map; SQL is a layer above it:
+
+* **Order-preserving key encoding** (Phase 7): tuples of typed values encoded
+  so bytewise order equals tuple order, giving table rows
+  (`table_id | pk`) and secondary indexes (`index_id | cols | pk`).
+* **Keyspaces / column families**: independent trees sharing one WAL, with
+  atomic writes across them, for catalog vs. data vs. index separation.
+* **Snapshots and optimistic transactions** provide the isolation a SQL
+  layer needs.
+* A future `ferrite-sql` crate depends only on the `ferritedb` public API.
+
+## Crate map
+
+| Crate | Owns |
+|---|---|
+| `ferrite-core` | errors, encodings, CRC32C, internal keys, `FileSystem` (`StdFs`, `MemFs`) |
+| `ferrite-wal` | WAL format, writer, reader, recovery modes |
+| `ferrite-memtable` | arena, skiplist |
+| `ferrite-sstable` | block and table builders/readers, bloom filter, footer |
+| `ferrite-cache` | sharded S3-FIFO block cache |
+| `ferrite-lsm` | file naming, versions, manifest, flush, compaction, iterators |
+| `ferritedb` | public API |
+| `ferrite-bench` | comparison harness and micro-benchmarks |
+
+Dependencies point downward only: `ferritedb → ferrite-lsm → {wal, memtable,
+sstable, cache} → ferrite-core`. Only `ferrite-bench` links other database
+engines.

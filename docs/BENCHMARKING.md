@@ -1,0 +1,132 @@
+# Benchmarking methodology
+
+Benchmark results are claims. This document sets the rules that make them
+reproducible and fair. **A number that does not follow these rules is not
+published, in the README or anywhere else.**
+
+## Tools
+
+| Tool | Measures | Where |
+|---|---|---|
+| `ferrite-bench` binary | end-to-end workloads: throughput, latency percentiles, RSS, disk, write amplification | `bench/ferrite-bench/src` |
+| Criterion (`cargo bench`) | building blocks in isolation (CRC, encodings, block decode, skiplist ops) | `bench/ferrite-bench/benches` |
+
+Criterion is great at statistically rigorous micro-benchmarks but isn't built
+for long-running workloads with tail-latency percentiles, resident memory and
+on-disk footprint. Those are what users feel, so macro workloads use the
+custom runner.
+
+## Running
+
+```sh
+# See what is compiled in (RocksDB needs --features rocksdb).
+cargo run -p ferrite-bench --release -- --list-engines
+
+# One engine, one workload, one process.
+cargo run -p ferrite-bench --release -- \
+    --engine redb --workload fillrandom -n 1000000 --value-size 100 \
+    --durability sync --seed 42 --data-dir /mnt/nvme/bench-data \
+    --json-out bench-results/2026-12-04-linux-nvme.jsonl
+
+# Micro-benchmarks.
+cargo bench -p ferrite-bench
+```
+
+Always run each engine/workload pair in **its own process**; peak RSS is
+process-wide.
+
+## Workloads
+
+All keys are 16-byte zero-padded decimal ids. Values are incompressible random
+bytes (the worst case for engines that compress; a compressibility option is
+planned). The operation sequence comes from a seeded xoshiro256** generator
+owned by the harness, so `--seed` reproduces it exactly across machines and
+dependency upgrades.
+
+| Workload | Preload | Timed operations | Key distribution |
+|---|---|---|---|
+| `fillseq` | – | `num_keys` inserts, ascending | sequential |
+| `fillrandom` | – | `ops` inserts | uniform, with repeats |
+| `overwrite` | yes | `ops` updates | uniform |
+| `readrandom` | yes | `ops` point reads (all hit) | uniform |
+| `scan` | yes | `ops` scans of `scan_len` keys | uniform start |
+| `ycsb-a` | yes | 50% read, 50% update | Zipfian θ=0.99, scrambled |
+| `ycsb-b` | yes | 95% read, 5% update | Zipfian |
+| `ycsb-c` | yes | 100% read | Zipfian |
+| `ycsb-d` | yes | 95% read, 5% insert | latest |
+| `ycsb-e` | yes | 95% scan (length 1..`scan_len`), 5% insert | Zipfian start |
+| `ycsb-f` | yes | 50% read, 50% read-modify-write | Zipfian |
+
+Preloading uses each engine's fastest bulk path (big batches, no per-write
+sync) and ends durable; it is timed separately and not part of throughput.
+
+## Durability: compare like with like
+
+The most common way engine comparisons mislead is comparing a synced engine
+with an unsynced one. Every report records the mode, and each adapter maps it
+as closely as the engine allows:
+
+| Harness mode | redb | sled | RocksDB | FerriteDB |
+|---|---|---|---|---|
+| `sync` | `Durability::Immediate` per commit | `flush()` after each write | `WriteOptions::set_sync(true)` | `Durability::Sync` |
+| `buffered` | `Durability::None` | background flush (500 ms) | `set_sync(false)` | `Durability::Buffered` |
+
+Each `put` is one acknowledged write (one transaction in redb). Batched-write
+workloads, where engines amortize commits, are a separate benchmark and must
+be labeled as such.
+
+## Metrics
+
+* **Throughput:** timed operations ÷ wall-clock time of the timed phase. The
+  final flush is reported separately.
+* **Latency:** every operation is timed with `Instant` and recorded in an
+  HdrHistogram (1 ns to 1 h, 3 significant digits); reported per operation
+  type as p50/p95/p99/p99.9/max. Timer overhead (~20-40 ns) is included,
+  which matters only for sub-microsecond in-memory operations.
+* **Peak RSS:** process high-water mark (`VmHWM` on Linux, peak working set
+  on Windows), so it includes the preload.
+* **Disk usage:** total size of the data directory after the final flush.
+  Engines that compact lazily may shrink later; report a post-compaction
+  number separately when it matters.
+* **Write amplification:** OS-level bytes written during the timed phase and
+  final flush ÷ key+value bytes written by the workload. On Linux the source
+  is `/proc/self/io` `write_bytes` (bytes sent to the storage layer). The
+  Windows counter (`WriteTransferCount`) counts bytes handed to `WriteFile`,
+  so it misses memory-mapped writes and is **not comparable** across engines
+  with different I/O styles. Use Linux numbers for write amplification.
+* **Correctness check:** `reads_found` must equal `reads_total` for workloads
+  that only read preloaded keys. Otherwise the run is invalid.
+
+## Rules for publishable results
+
+1. **Release build** (`--release`). Reports from debug builds are flagged and
+   must never be published.
+2. **Reference platform: Linux** on a dedicated machine or VM, data on a real
+   SSD/NVMe file system (ext4 or XFS), **not tmpfs**. Windows and macOS
+   results are fine for development but are labeled by platform.
+3. **Dataset vs. memory:** state the dataset size relative to RAM. Read
+   results where everything fits in the page cache measure memory, not
+   storage; include at least one configuration larger than the cache
+   (e.g. via a cgroup memory limit).
+4. **Repeat** each configuration at least 5 times; report the median and the
+   spread (min-max). Drop nothing without saying why.
+5. **Quiet machine:** fixed CPU frequency governor (`performance`), no other
+   load, `sync` and `echo 3 > /proc/sys/vm/drop_caches` between runs for
+   cold-cache results.
+6. **Same versions:** the committed `Cargo.lock` pins every engine. Reports
+   carry the git SHA and a dirty flag; runs from a dirty tree are not
+   published.
+7. **Configuration disclosed:** default options unless a run is explicitly
+   named as tuned (e.g. `rocksdb-blobdb`), with the full options listed.
+8. **Every optimization gets a before/after comparison** against the previous
+   baseline on the same machine, committed with the change.
+9. **No cherry-picking:** publish the workloads where FerriteDB loses next to
+   the ones where it wins.
+
+## Result files
+
+`bench-results/` holds JSON-lines files, one report per line, named
+`YYYY-MM-DD-<platform>-<storage>.jsonl`, plus a short `.md` describing the
+machine (CPU, RAM, disk model, kernel, file system). The schema is
+`ferrite_bench::report::Report`; `schema_version` changes whenever a field
+changes meaning.
