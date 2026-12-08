@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 ferrite-core.workspace = true
+ferrite-cache.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

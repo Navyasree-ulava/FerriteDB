@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ferrite_core::Result;
 use ferrite_core::fs::FileSystem;
-use ferrite_sstable::Table;
+use ferrite_sstable::{BlockCache, Table};
 
 use crate::filename::FileKind;
 
@@ -20,6 +20,7 @@ pub(crate) struct TableCache {
     dir: PathBuf,
     capacity: usize,
     state: Mutex<State>,
+    blocks: Option<Arc<BlockCache>>,
 }
 
 #[derive(Debug, Default)]
@@ -39,12 +40,18 @@ impl State {
 }
 
 impl TableCache {
-    pub(crate) fn new(fs: Arc<dyn FileSystem>, dir: PathBuf, capacity: usize) -> Self {
+    pub(crate) fn new(
+        fs: Arc<dyn FileSystem>,
+        dir: PathBuf,
+        capacity: usize,
+        blocks: Option<Arc<BlockCache>>,
+    ) -> Self {
         TableCache {
             fs,
             dir,
             capacity: capacity.max(1),
             state: Mutex::default(),
+            blocks,
         }
     }
 
@@ -55,7 +62,8 @@ impl TableCache {
         }
         // Open outside the lock; a racing opener just wastes one open.
         let path = self.dir.join(FileKind::Table(number).file_name());
-        let table = Table::open(self.fs.open_random_access(&path)?, number)?;
+        let file = self.fs.open_random_access(&path)?;
+        let table = Table::open_cached(file, number, self.blocks.clone())?;
         let mut state = self.lock();
         if let Some(t) = state.touch(number) {
             return Ok(t);
@@ -76,6 +84,11 @@ impl TableCache {
     /// Forgets a table whose file has been deleted.
     pub(crate) fn evict(&self, number: u64) {
         self.lock().tables.remove(&number);
+    }
+
+    /// The data block cache shared by the tables.
+    pub(crate) fn block_cache(&self) -> Option<&BlockCache> {
+        self.blocks.as_deref()
     }
 
     /// File numbers of the cached tables.
@@ -113,7 +126,7 @@ mod tests {
             b.add(key.as_bytes(), b"v").unwrap();
             b.finish().unwrap();
         }
-        let cache = TableCache::new(fs, dir.to_path_buf(), 2);
+        let cache = TableCache::new(fs, dir.to_path_buf(), 2, None);
         cache.get(1).unwrap();
         cache.get(2).unwrap();
         cache.get(1).unwrap();

@@ -16,6 +16,7 @@ ferrite-core = { path = "crates/ferrite-core" }
 ferrite-wal = { path = "crates/ferrite-wal" }
 ferrite-memtable = { path = "crates/ferrite-memtable" }
 ferrite-sstable = { path = "crates/ferrite-sstable" }
+ferrite-cache = { path = "crates/ferrite-cache" }
 ferrite-lsm = { path = "crates/ferrite-lsm" }
 ferritedb = { path = "crates/ferritedb" }
 

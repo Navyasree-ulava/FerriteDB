@@ -183,7 +183,8 @@ impl Outputs<'_> {
     ) -> Result<Vec<FileMetaData>> {
         let mut children: Vec<BoxedIter> = Vec::new();
         for f in c.inputs.iter().chain(&c.next_inputs) {
-            children.push(Box::new(tables.get(f.number)?.iter()));
+            let table = tables.get(f.number)?;
+            children.push(Box::new(table.iter_without_filling_cache()));
         }
         let mut input = MergingIterator::new(children);
         input.seek_to_first();

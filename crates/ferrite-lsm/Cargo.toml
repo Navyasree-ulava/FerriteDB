@@ -13,6 +13,7 @@ ferrite-core.workspace = true
 ferrite-wal.workspace = true
 ferrite-memtable.workspace = true
 ferrite-sstable.workspace = true
+ferrite-cache.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

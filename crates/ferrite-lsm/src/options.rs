@@ -39,7 +39,7 @@ pub struct Options {
     /// Bloom filter bits per key; 0 disables filters. 10 gives about a 1%
     /// false-positive rate. Applies to tables written from now on.
     pub bloom_bits_per_key: u32,
-    /// Block cache capacity in bytes. (Phase 2; currently ignored.)
+    /// Block cache capacity in bytes; 0 disables the cache.
     pub block_cache_bytes: usize,
     /// Number of L0 files that triggers compacting them into L1.
     pub level0_file_compaction_trigger: usize,

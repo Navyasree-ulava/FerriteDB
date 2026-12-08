@@ -63,6 +63,9 @@ const FILTER_NAME: &[u8] = b"filter.bloom";
 /// Default bloom filter size; about a 1% false-positive rate.
 pub const DEFAULT_BLOOM_BITS_PER_KEY: u32 = 10;
 
+/// A cache of data blocks that have passed their checksum, shared by tables.
+pub type BlockCache = ferrite_cache::Cache<std::sync::Arc<Block>>;
+
 /// Compression applied to a block. Values are part of the on-disk format.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]

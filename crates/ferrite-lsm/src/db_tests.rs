@@ -544,3 +544,36 @@ fn deleted_tables_leave_the_table_cache() {
         .collect();
     assert!(db.tables.cached().iter().all(|n| live.contains(n)));
 }
+
+#[test]
+fn repeated_reads_hit_the_block_cache_and_compaction_stays_out_of_it() {
+    for block_cache_bytes in [0, 1 << 20] {
+        let fs = Arc::new(MemFs::new());
+        let db = open(
+            &fs,
+            Options {
+                block_cache_bytes,
+                ..tiny_levels()
+            },
+        );
+        for i in 0..2000u32 {
+            db.put(format!("k{:04}", (i * 7919) % 500), i.to_le_bytes())
+                .unwrap();
+        }
+        db.flush().unwrap();
+        assert!(db.level_file_counts()[1..].iter().sum::<usize>() > 0);
+        assert_eq!(
+            db.block_cache_hits_and_misses().0,
+            0,
+            "nothing read by the user yet"
+        );
+        let first = db.get("k0042").unwrap();
+        let (_, misses) = db.block_cache_hits_and_misses();
+        for _ in 0..10 {
+            assert_eq!(db.get("k0042").unwrap(), first);
+        }
+        let (hits, misses_after) = db.block_cache_hits_and_misses();
+        assert_eq!(misses_after, misses);
+        assert_eq!(hits >= 10, block_cache_bytes > 0, "{hits}");
+    }
+}

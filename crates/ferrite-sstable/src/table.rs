@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ferrite_cache::CacheKey;
 use ferrite_core::fs::RandomAccessFile;
 use ferrite_core::iter::InternalIterator;
 use ferrite_core::{Error, Result, checksum};
@@ -9,7 +10,7 @@ use ferrite_core::{Error, Result, checksum};
 use crate::block::{Block, BlockIter};
 use crate::bloom::Filter;
 use crate::footer::{FOOTER_SIZE, Footer};
-use crate::{BLOCK_TRAILER_SIZE, BlockHandle, CompressionType, FILTER_NAME};
+use crate::{BLOCK_TRAILER_SIZE, BlockCache, BlockHandle, CompressionType, FILTER_NAME};
 
 /// An open, immutable table.
 #[derive(Debug)]
@@ -18,6 +19,7 @@ pub struct Table {
     file_number: u64,
     index: Arc<Block>,
     filter: Option<Filter>,
+    cache: Option<Arc<BlockCache>>,
     /// End of the data/meta region (where the footer starts).
     data_end: u64,
 }
@@ -25,6 +27,17 @@ pub struct Table {
 impl Table {
     /// Opens a table: validates the footer and loads the index and filter.
     pub fn open(file: Arc<dyn RandomAccessFile>, file_number: u64) -> Result<Arc<Table>> {
+        Self::open_cached(file, file_number, None)
+    }
+
+    /// Like [`Table::open`], keeping data blocks it reads in `cache`.
+    /// `file_number` must identify this file's contents among all users of
+    /// the cache.
+    pub fn open_cached(
+        file: Arc<dyn RandomAccessFile>,
+        file_number: u64,
+        cache: Option<Arc<BlockCache>>,
+    ) -> Result<Arc<Table>> {
         let size = file.size();
         if size < FOOTER_SIZE as u64 {
             return Err(Error::corruption(format!(
@@ -42,6 +55,7 @@ impl Table {
             file_number,
             index,
             filter,
+            cache,
             data_end,
         }))
     }
@@ -56,9 +70,28 @@ impl Table {
         self.filter.as_ref().is_none_or(|f| f.may_contain(user_key))
     }
 
-    /// Reads and verifies one block.
+    /// Returns one data block, from the cache or read and verified.
     pub fn read_block(&self, handle: BlockHandle) -> Result<Arc<Block>> {
-        read_block(self.file.as_ref(), self.file_number, self.data_end, handle)
+        self.block(handle, true)
+    }
+
+    fn block(&self, handle: BlockHandle, fill_cache: bool) -> Result<Arc<Block>> {
+        let read = || read_block(self.file.as_ref(), self.file_number, self.data_end, handle);
+        let Some(cache) = &self.cache else {
+            return read();
+        };
+        let key = CacheKey {
+            file_number: self.file_number,
+            block_offset: handle.offset,
+        };
+        if let Some(block) = cache.get(key) {
+            return Ok(block);
+        }
+        let block = read()?;
+        if fill_cache {
+            cache.insert(key, Arc::clone(&block), block.size());
+        }
+        Ok(block)
     }
 
     /// Returns the first entry with internal key >= `target`, if any. The
@@ -83,7 +116,18 @@ impl Table {
 
     /// A two-level iterator over every entry.
     pub fn iter(self: &Arc<Self>) -> TableIter {
+        self.iter_with(true)
+    }
+
+    /// Like [`Table::iter`] but adding nothing to the block cache, for bulk
+    /// reads such as compaction that would push out hot blocks.
+    pub fn iter_without_filling_cache(self: &Arc<Self>) -> TableIter {
+        self.iter_with(false)
+    }
+
+    fn iter_with(self: &Arc<Self>, fill_cache: bool) -> TableIter {
         TableIter {
+            fill_cache,
             index: BlockIter::new(Arc::clone(&self.index)),
             table: Arc::clone(self),
             data: None,
@@ -172,6 +216,7 @@ pub struct TableIter {
     index: BlockIter,
     data: Option<BlockIter>,
     err: Option<Error>,
+    fill_cache: bool,
 }
 
 impl TableIter {
@@ -182,7 +227,7 @@ impl TableIter {
             return;
         }
         let block = decode_handle(self.index.value(), self.table.file_number)
-            .and_then(|h| self.table.read_block(h));
+            .and_then(|h| self.table.block(h, self.fill_cache));
         match block {
             Ok(b) => self.data = Some(BlockIter::new(b)),
             Err(e) => self.err = Some(e),

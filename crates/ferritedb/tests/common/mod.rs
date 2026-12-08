@@ -27,6 +27,7 @@ pub fn small_options(write_buffer_size: usize) -> Options {
     opts.level_size_multiplier = 2;
     opts.target_file_size = 1024;
     opts.max_open_tables = 2;
+    opts.block_cache_bytes = 4 * 1024;
     opts
 }
 

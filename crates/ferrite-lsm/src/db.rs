@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
+use ferrite_cache::{Cache, Policy};
 use ferrite_core::fs::{FileLock, FileSystem, StdFs};
 use ferrite_core::key::ParsedInternalKey;
 use ferrite_core::{Error, InternalKey, Result, SeqNo, ValueKind};
@@ -145,10 +146,13 @@ impl Db {
         }
 
         // Persist recovered data, start a fresh WAL, and record both.
+        let blocks = (opts.block_cache_bytes > 0)
+            .then(|| Arc::new(Cache::new(opts.block_cache_bytes, Policy::S3Fifo)));
         let tables = Arc::new(TableCache::new(
             Arc::clone(&fs),
             dir.clone(),
             opts.max_open_tables,
+            blocks,
         ));
         let mut edit = VersionEdit {
             last_sequence: Some(last_seq),
@@ -440,6 +444,13 @@ impl Db {
             }
         }
         Ok(None)
+    }
+
+    /// Block cache lookups that hit and that missed (diagnostics and tests).
+    pub fn block_cache_hits_and_misses(&self) -> (u64, u64) {
+        self.tables
+            .block_cache()
+            .map_or((0, 0), |c| c.hits_and_misses())
     }
 
     /// Number of live table files at each level (diagnostics and tests).
