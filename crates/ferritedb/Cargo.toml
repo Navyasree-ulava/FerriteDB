@@ -14,3 +14,7 @@ ferrite-lsm.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+ferrite-core.workspace = true
+proptest.workspace = true

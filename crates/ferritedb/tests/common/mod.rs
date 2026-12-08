@@ -1,0 +1,30 @@
+//! Helpers shared by the integration suites.
+
+#![allow(dead_code)] // each test binary uses a different subset
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ferritedb::{Db, FileSystem, MemFs, Options, Result};
+
+/// Database directory used by every suite.
+pub const DIR: &str = "/db";
+
+/// What a database should contain.
+pub type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+pub fn open(fs: &Arc<MemFs>, opts: Options) -> Result<Db> {
+    Db::open_with_fs(fs.clone() as Arc<dyn FileSystem>, DIR, opts)
+}
+
+/// Options small enough that short workloads flush many times.
+pub fn small_options(write_buffer_size: usize) -> Options {
+    let mut opts = Options::default();
+    opts.write_buffer_size = write_buffer_size;
+    opts.block_size = 128;
+    opts
+}
+
+pub fn contents(db: &Db) -> Result<Model> {
+    db.scan::<&[u8]>(..)?.collect()
+}
