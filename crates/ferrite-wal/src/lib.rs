@@ -3,7 +3,7 @@
 //! Every write is appended here before it reaches the memtable, so the
 //! memtable can be rebuilt after a crash.
 //!
-//! # Format (planned for Phase 1)
+//! # Format
 //!
 //! The log is a sequence of fixed-size [`BLOCK_SIZE`] blocks. A logical record
 //! (an encoded write batch) is split into fragments that never cross a block
@@ -26,6 +26,12 @@
 //!
 //! Concurrent writers queue up; one leader appends all their batches and
 //! issues a single `fsync`, amortizing the sync cost across the group.
+
+mod reader;
+mod writer;
+
+pub use reader::LogReader;
+pub use writer::LogWriter;
 
 /// Size of a log block in bytes.
 pub const BLOCK_SIZE: usize = 32 * 1024;
@@ -76,12 +82,20 @@ pub enum RecoveryMode {
 }
 
 #[cfg(test)]
+mod format_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn record_type_roundtrip() {
-        for t in [RecordType::Full, RecordType::First, RecordType::Middle, RecordType::Last] {
+        for t in [
+            RecordType::Full,
+            RecordType::First,
+            RecordType::Middle,
+            RecordType::Last,
+        ] {
             assert_eq!(RecordType::try_from(t as u8), Ok(t));
         }
         // 0 is reserved for zero-filled block padding.
