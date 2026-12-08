@@ -49,6 +49,8 @@ pub struct Options {
     pub level_size_multiplier: u64,
     /// Size at which compaction starts a new output file, in bytes.
     pub target_file_size: u64,
+    /// Most SSTables kept open between reads.
+    pub max_open_tables: usize,
     /// How WAL damage is handled when recovering.
     pub wal_recovery_mode: RecoveryMode,
 }
@@ -67,6 +69,7 @@ impl Default for Options {
             max_bytes_for_level_base: 256 * 1024 * 1024,
             level_size_multiplier: 10,
             target_file_size: 32 * 1024 * 1024,
+            max_open_tables: 500,
             wal_recovery_mode: RecoveryMode::default(),
         }
     }

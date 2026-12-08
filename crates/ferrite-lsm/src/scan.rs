@@ -1,11 +1,13 @@
 //! `Db::scan`.
 
 use std::ops::{Bound, RangeBounds};
+use std::sync::Arc;
 
 use ferrite_core::Result;
 
 use crate::db::Db;
 use crate::db_iter::DbIterator;
+use crate::level_iter::LevelIter;
 use crate::merge::{BoxedIter, MergingIterator};
 
 fn owned(b: Bound<&impl AsRef<[u8]>>) -> Bound<Vec<u8>> {
@@ -25,8 +27,14 @@ impl Db {
         if let Some(imm) = &view.imm {
             children.push(Box::new(imm.iter()));
         }
-        for f in view.version.files.iter().flatten() {
+        // L0 files overlap and need an iterator each; every other level is
+        // one iterator that opens files as the scan reaches them.
+        for f in &view.version.files[0] {
             children.push(Box::new(self.tables.get(f.number)?.iter()));
+        }
+        for level in view.version.files[1..].iter().filter(|l| !l.is_empty()) {
+            let tables = Arc::clone(&self.tables);
+            children.push(Box::new(LevelIter::new(level.clone(), tables)));
         }
         let merged = MergingIterator::new(children);
         let (start, end) = (owned(range.start_bound()), owned(range.end_bound()));

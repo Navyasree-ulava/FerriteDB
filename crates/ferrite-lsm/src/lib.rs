@@ -19,6 +19,7 @@ mod compaction;
 mod db;
 mod db_iter;
 pub mod filename;
+mod level_iter;
 mod merge;
 mod options;
 mod scan;

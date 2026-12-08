@@ -61,7 +61,7 @@ pub struct Db {
     write: Mutex<WriteState>,
     view: RwLock<Arc<ReadView>>,
     visible_seq: AtomicU64,
-    pub(crate) tables: TableCache,
+    pub(crate) tables: Arc<TableCache>,
     _lock: FileLock,
 }
 
@@ -145,7 +145,11 @@ impl Db {
         }
 
         // Persist recovered data, start a fresh WAL, and record both.
-        let tables = TableCache::new(Arc::clone(&fs), dir.clone());
+        let tables = Arc::new(TableCache::new(
+            Arc::clone(&fs),
+            dir.clone(),
+            opts.max_open_tables,
+        ));
         let mut edit = VersionEdit {
             last_sequence: Some(last_seq),
             ..VersionEdit::default()
@@ -408,12 +412,15 @@ impl Db {
             }
         }
         let target = InternalKey::for_lookup(key, seq);
-        // L0 newest first, then deeper levels, which hold older data.
-        let files = view.version.files[0]
+        // L0 files overlap, so try each, newest first. A deeper level has at
+        // most one file that can hold the key, and holds older data than the
+        // levels above it.
+        let version = &view.version;
+        let level0 = version.files[0].iter().rev();
+        let deeper = version.files[1..]
             .iter()
-            .rev()
-            .chain(view.version.files[1..].iter().flatten());
-        for f in files {
+            .filter_map(|level| level.get(level.partition_point(|f| f.largest.user_key() < key)));
+        for f in level0.chain(deeper) {
             if key < f.smallest.user_key() || key > f.largest.user_key() {
                 continue;
             }

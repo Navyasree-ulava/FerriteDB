@@ -487,3 +487,60 @@ fn reads_never_miss_while_compaction_discards_old_versions() {
         done.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }
+
+#[test]
+fn scans_open_files_as_they_reach_them_and_the_cache_is_bounded() {
+    let fs = Arc::new(MemFs::new());
+    {
+        let db = open(&fs, tiny_levels());
+        for i in 0..3000u32 {
+            db.put(format!("k{i:05}"), [1u8; 20]).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    let opts = Options {
+        max_open_tables: 3,
+        ..tiny_levels()
+    };
+    let db = open(&fs, opts);
+    let files = db.num_table_files();
+    let levels = db.level_file_counts();
+    assert!(files > 10, "{levels:?}");
+
+    let first = db.scan("k01500"..).unwrap().next().unwrap().unwrap();
+    assert_eq!(first.0, b"k01500");
+    let used_levels = levels[1..].iter().filter(|&&n| n > 0).count();
+    assert!(
+        db.tables.cached().len() <= levels[0] + used_levels,
+        "a short scan opens one file per level, not all {files}"
+    );
+
+    assert_eq!(scan_all(&db).len(), 3000);
+    for i in (0..3000u32).step_by(101) {
+        assert!(db.get(format!("k{i:05}")).unwrap().is_some(), "k{i:05}");
+    }
+    assert!(db.tables.cached().len() <= 3);
+}
+
+#[test]
+fn deleted_tables_leave_the_table_cache() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, tiny_levels());
+    for round in 0..10u32 {
+        for i in 0..300u32 {
+            db.put(format!("k{i:04}"), round.to_le_bytes()).unwrap();
+        }
+        assert_eq!(scan_all(&db).len(), 300);
+    }
+    db.flush().unwrap();
+    let live: std::collections::HashSet<u64> = db
+        .read_view()
+        .1
+        .version
+        .files
+        .iter()
+        .flatten()
+        .map(|f| f.number)
+        .collect();
+    assert!(db.tables.cached().iter().all(|n| live.contains(n)));
+}
