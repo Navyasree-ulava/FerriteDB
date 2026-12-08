@@ -19,7 +19,7 @@ support is reported as such and removed, never quietly re-scoped.
 Workloads where we expect to **lose** are benchmarked and published too:
 cold point reads against B-trees, and long range scans.
 
-## Phase 0: scaffold ✅ (current)
+## Phase 0: scaffold ✅
 
 - [x] Cargo workspace, lint and toolchain configuration
 - [x] `ferrite-core`: errors, encodings, CRC32C, internal keys, `FileSystem`
@@ -30,7 +30,12 @@ cold point reads against B-trees, and long range scans.
 - [x] CI: fmt, clippy, tests on 3 OSes, MSRV, Miri, docs, cargo-deny
 - [x] Architecture, benchmarking, profiling and testing docs
 
-## Phase 1: correct single-writer engine
+## Phase 1: correct single-writer engine ✅
+
+Done, with a development baseline on Windows
+([results](../bench-results/2026-12-08-windows-nvme.md)). A Linux baseline
+that meets the publishing rules is still owed.
+
 
 - WAL writer and reader with all three recovery modes
 - Arena skiplist memtable (single writer, concurrent readers)
@@ -44,7 +49,7 @@ cold point reads against B-trees, and long range scans.
 - FerriteDB adapter in the harness, plus fjall and heed/LMDB adapters
 - **Benchmark:** first baseline for all workloads (expected to be slow)
 
-## Phase 2: compaction and read path
+## Phase 2: compaction and read path (current)
 
 - Leveled compaction with per-level size targets; tombstone GC
 - Merging iterators across memtables and levels
