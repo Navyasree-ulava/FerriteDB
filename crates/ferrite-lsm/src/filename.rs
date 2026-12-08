@@ -101,8 +101,16 @@ mod tests {
     #[test]
     fn rejects_foreign_files() {
         for name in [
-            "", "README", "foo.sst", "+12.log", " 12.log", "12.LOG", "MANIFEST-", "MANIFEST-x",
-            "000001.sst.bak", "99999999999999999999999.sst",
+            "",
+            "README",
+            "foo.sst",
+            "+12.log",
+            " 12.log",
+            "12.LOG",
+            "MANIFEST-",
+            "MANIFEST-x",
+            "000001.sst.bak",
+            "99999999999999999999999.sst",
         ] {
             assert_eq!(FileKind::parse(name), None, "{name:?}");
         }

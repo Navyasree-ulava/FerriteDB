@@ -10,6 +10,7 @@ pub mod checksum;
 pub mod coding;
 pub mod error;
 pub mod fs;
+pub mod iter;
 pub mod key;
 
 pub use error::{Error, Result};

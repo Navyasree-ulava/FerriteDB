@@ -37,7 +37,11 @@ impl SeqNo {
 
     /// Creates a sequence number, returning `None` if it exceeds [`SeqNo::MAX`].
     pub const fn new(v: u64) -> Option<SeqNo> {
-        if v <= Self::MAX.0 { Some(SeqNo(v)) } else { None }
+        if v <= Self::MAX.0 {
+            Some(SeqNo(v))
+        } else {
+            None
+        }
     }
 
     /// The raw value.
@@ -120,7 +124,11 @@ impl<'a> ParsedInternalKey<'a> {
         let split = encoded.len().checked_sub(TRAILER_LEN)?;
         let (user_key, trailer) = encoded.split_at(split);
         let (seqno, kind) = unpack_trailer(decode_fixed64(trailer)?)?;
-        Some(ParsedInternalKey { user_key, seqno, kind })
+        Some(ParsedInternalKey {
+            user_key,
+            seqno,
+            kind,
+        })
     }
 }
 
@@ -207,7 +215,13 @@ impl PartialOrd for InternalKey {
 impl fmt::Debug for InternalKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let p = self.parsed();
-        write!(f, "{:?}@{:?}:{:?}", p.user_key.escape_ascii().to_string(), p.seqno, p.kind)
+        write!(
+            f,
+            "{:?}@{:?}:{:?}",
+            p.user_key.escape_ascii().to_string(),
+            p.seqno,
+            p.kind
+        )
     }
 }
 
@@ -252,7 +266,7 @@ mod tests {
 
     #[test]
     fn ordering_newest_first_within_user_key() {
-        let mut keys = vec![
+        let mut keys = [
             InternalKey::new(b"b", seq(1), ValueKind::Put),
             InternalKey::new(b"a", seq(1), ValueKind::Put),
             InternalKey::new(b"a", seq(9), ValueKind::Delete),
@@ -260,11 +274,19 @@ mod tests {
             InternalKey::new(b"ab", seq(100), ValueKind::Put),
         ];
         keys.sort();
-        let order: Vec<(&[u8], u64)> =
-            keys.iter().map(|k| (k.user_key(), k.parsed().seqno.get())).collect();
+        let order: Vec<(&[u8], u64)> = keys
+            .iter()
+            .map(|k| (k.user_key(), k.parsed().seqno.get()))
+            .collect();
         assert_eq!(
             order,
-            vec![(&b"a"[..], 9), (&b"a"[..], 5), (&b"a"[..], 1), (&b"ab"[..], 100), (&b"b"[..], 1)]
+            vec![
+                (&b"a"[..], 9),
+                (&b"a"[..], 5),
+                (&b"a"[..], 1),
+                (&b"ab"[..], 100),
+                (&b"b"[..], 1)
+            ]
         );
     }
 
@@ -276,7 +298,10 @@ mod tests {
         let at6 = InternalKey::new(b"k", seq(6), ValueKind::Put);
         assert!(lookup <= at5_put);
         assert!(lookup < at5_del);
-        assert!(at6 < lookup, "versions newer than the snapshot sort before the seek key");
+        assert!(
+            at6 < lookup,
+            "versions newer than the snapshot sort before the seek key"
+        );
     }
 
     #[test]

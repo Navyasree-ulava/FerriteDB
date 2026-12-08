@@ -2,26 +2,32 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 /// Convenience alias used throughout FerriteDB.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Errors produced by the storage engine.
 ///
+/// `Clone` so iterators can keep reporting an error they hit; the I/O
+/// error is shared behind an `Arc` for that reason.
+///
 /// Corruption is kept distinct from I/O failure on purpose: an I/O error may
 /// be transient (disk full, permission denied), while corruption means bytes on
 /// disk failed validation and recovery policy has to decide what to do.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
     /// An operating-system level I/O failure.
-    Io(io::Error),
+    Io(Arc<io::Error>),
     /// Persistent data failed a checksum or structural check.
     Corruption(String),
     /// The caller passed an argument the engine cannot accept.
     InvalidArgument(String),
     /// The database has been closed or a background error made it read-only.
     Closed,
+    /// Another process (or handle) holds the database lock.
+    Locked(String),
 }
 
 impl Error {
@@ -33,6 +39,14 @@ impl Error {
     /// Builds an [`Error::InvalidArgument`] from anything printable.
     pub fn invalid_argument(msg: impl Into<String>) -> Self {
         Error::InvalidArgument(msg.into())
+    }
+
+    /// The underlying I/O error kind, if this is an I/O error.
+    pub fn io_kind(&self) -> Option<io::ErrorKind> {
+        match self {
+            Error::Io(e) => Some(e.kind()),
+            _ => None,
+        }
     }
 
     /// Returns `true` if this error indicates on-disk corruption.
@@ -48,6 +62,7 @@ impl fmt::Display for Error {
             Error::Corruption(msg) => write!(f, "corruption: {msg}"),
             Error::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Error::Closed => f.write_str("database is closed"),
+            Error::Locked(what) => write!(f, "{what} is locked by another user"),
         }
     }
 }
@@ -55,7 +70,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(e) => Some(e),
+            Error::Io(e) => Some(e.as_ref()),
             _ => None,
         }
     }
@@ -63,7 +78,7 @@ impl std::error::Error for Error {
 
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        Error::Io(e)
+        Error::Io(Arc::new(e))
     }
 }
 

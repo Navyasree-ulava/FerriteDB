@@ -16,7 +16,11 @@ const fn build_tables() -> [[u32; 256]; 8] {
         let mut crc = i as u32;
         let mut k = 0;
         while k < 8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ POLY } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ POLY
+            } else {
+                crc >> 1
+            };
             k += 1;
         }
         t[0][i] = crc;
@@ -38,8 +42,8 @@ const fn build_tables() -> [[u32; 256]; 8] {
 /// Extends a running CRC32C with `data`. Start with `crc = 0`.
 pub fn extend(crc: u32, data: &[u8]) -> u32 {
     let mut crc = !crc;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
+    let (chunks, rest) = data.as_chunks::<8>();
+    for c in chunks {
         let lo = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         crc = TABLES[7][(lo & 0xff) as usize]
             ^ TABLES[6][((lo >> 8) & 0xff) as usize]
@@ -50,7 +54,7 @@ pub fn extend(crc: u32, data: &[u8]) -> u32 {
             ^ TABLES[1][c[6] as usize]
             ^ TABLES[0][c[7] as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rest {
         crc = (crc >> 8) ^ TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize];
     }
     !crc
@@ -89,7 +93,11 @@ mod tests {
         for &b in data {
             crc ^= u32::from(b);
             for _ in 0..8 {
-                crc = if crc & 1 != 0 { (crc >> 1) ^ POLY } else { crc >> 1 };
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ POLY
+                } else {
+                    crc >> 1
+                };
             }
         }
         !crc

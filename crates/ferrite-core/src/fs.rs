@@ -18,7 +18,7 @@
 //! systems, which is the point). Files are never overwritten in place: the
 //! engine always writes a new file and renames it into position.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -75,6 +75,29 @@ pub trait FileSystem: Send + Sync + fmt::Debug {
     fn remove_file(&self, path: &Path) -> Result<()>;
     /// Makes directory entries in `path` (creates, renames, removes) durable.
     fn sync_dir(&self, path: &Path) -> Result<()>;
+    /// Takes an exclusive lock on `path` (creating the file if needed), held
+    /// until the returned guard is dropped. Fails with [`Error::Locked`] if
+    /// someone else holds it.
+    fn lock_file(&self, path: &Path) -> Result<FileLock>;
+}
+
+/// An exclusive lock held until dropped. See [`FileSystem::lock_file`].
+pub struct FileLock {
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl FileLock {
+    fn new(guard: impl Send + Sync + 'static) -> Self {
+        FileLock {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl fmt::Debug for FileLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileLock")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -161,12 +184,20 @@ impl FileSystem for StdFs {
     }
 
     fn create(&self, path: &Path) -> Result<Box<dyn WritableFile>> {
-        let file = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
-        Ok(Box::new(StdWritableFile { inner: BufWriter::with_capacity(WRITE_BUFFER, file) }))
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        Ok(Box::new(StdWritableFile {
+            inner: BufWriter::with_capacity(WRITE_BUFFER, file),
+        }))
     }
 
     fn open_sequential(&self, path: &Path) -> Result<Box<dyn SequentialFile>> {
-        Ok(Box::new(StdSequentialFile { file: File::open(path)? }))
+        Ok(Box::new(StdSequentialFile {
+            file: File::open(path)?,
+        }))
     }
 
     fn open_random_access(&self, path: &Path) -> Result<Arc<dyn RandomAccessFile>> {
@@ -214,6 +245,21 @@ impl FileSystem for StdFs {
         // without extra flags; directory fsync is not available there.
         Ok(())
     }
+
+    fn lock_file(&self, path: &Path) -> Result<FileLock> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            // The OS releases the lock when the file handle is closed.
+            Ok(()) => Ok(FileLock::new(file)),
+            Err(fs::TryLockError::WouldBlock) => Err(Error::Locked(path.display().to_string())),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +302,8 @@ struct MemState {
     next_inode: InodeId,
     /// Bumped on every crash; handles from an older generation stop working.
     generation: u64,
+    /// Paths currently locked via `lock_file`.
+    locks: HashSet<PathBuf>,
 }
 
 impl MemState {
@@ -283,11 +331,15 @@ impl MemState {
     }
 
     fn inode(&self, id: InodeId) -> &Inode {
-        self.inodes.get(&id).expect("MemFs invariant: referenced inode exists")
+        self.inodes
+            .get(&id)
+            .expect("MemFs invariant: referenced inode exists")
     }
 
     fn inode_mut(&mut self, id: InodeId) -> &mut Inode {
-        self.inodes.get_mut(&id).expect("MemFs invariant: referenced inode exists")
+        self.inodes
+            .get_mut(&id)
+            .expect("MemFs invariant: referenced inode exists")
     }
 
     /// Drops inodes no directory entry (live or durable) refers to and no
@@ -305,11 +357,11 @@ impl MemState {
 }
 
 fn not_found(path: &Path) -> Error {
-    Error::Io(io::Error::new(io::ErrorKind::NotFound, path.display().to_string()))
+    io::Error::new(io::ErrorKind::NotFound, path.display().to_string()).into()
 }
 
 fn stale_handle() -> Error {
-    Error::Io(io::Error::other("file handle invalidated by simulated crash"))
+    io::Error::other("file handle invalidated by simulated crash").into()
 }
 
 /// An in-memory file system with a strict crash model. Cloning shares state.
@@ -336,6 +388,7 @@ impl MemFs {
     pub fn crash(&self, mode: CrashMode) {
         let mut st = self.lock();
         st.generation += 1;
+        st.locks.clear(); // the crashed process no longer holds anything
         for dir in st.dirs.values_mut() {
             dir.live = dir.durable.clone();
         }
@@ -398,7 +451,8 @@ struct MemWritableFile(MemHandle);
 impl WritableFile for MemWritableFile {
     fn append(&mut self, data: &[u8]) -> Result<()> {
         let id = self.0.inode;
-        self.0.with(|st| st.inode_mut(id).data.extend_from_slice(data))
+        self.0
+            .with(|st| st.inode_mut(id).data.extend_from_slice(data))
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -478,13 +532,21 @@ impl FileSystem for MemFs {
         st.next_inode += 1;
         st.inodes.insert(id, Inode::default());
         let generation = st.generation;
-        Ok(Box::new(MemWritableFile(MemHandle { fs: self.clone(), inode: id, generation })))
+        Ok(Box::new(MemWritableFile(MemHandle {
+            fs: self.clone(),
+            inode: id,
+            generation,
+        })))
     }
 
     fn open_sequential(&self, path: &Path) -> Result<Box<dyn SequentialFile>> {
         let st = self.lock();
         let inode = st.lookup(path)?;
-        let handle = MemHandle { fs: self.clone(), inode, generation: st.generation };
+        let handle = MemHandle {
+            fs: self.clone(),
+            inode,
+            generation: st.generation,
+        };
         Ok(Box::new(MemSequentialFile { handle, pos: 0 }))
     }
 
@@ -492,7 +554,11 @@ impl FileSystem for MemFs {
         let st = self.lock();
         let inode = st.lookup(path)?;
         let size = st.inode(inode).data.len() as u64;
-        let handle = MemHandle { fs: self.clone(), inode, generation: st.generation };
+        let handle = MemHandle {
+            fs: self.clone(),
+            inode,
+            generation: st.generation,
+        };
         Ok(Arc::new(MemRandomAccessFile { handle, size }))
     }
 
@@ -518,7 +584,11 @@ impl FileSystem for MemFs {
         let (from_dir, from_name) = MemState::split(from)?;
         let (to_dir, to_name) = MemState::split(to)?;
         st.dir_mut(&to_dir)?; // validate the target directory before mutating
-        let id = st.dir_mut(&from_dir)?.live.remove(&from_name).ok_or_else(|| not_found(from))?;
+        let id = st
+            .dir_mut(&from_dir)?
+            .live
+            .remove(&from_name)
+            .ok_or_else(|| not_found(from))?;
         st.dir_mut(&to_dir)?.live.insert(to_name, id);
         Ok(())
     }
@@ -526,7 +596,11 @@ impl FileSystem for MemFs {
     fn remove_file(&self, path: &Path) -> Result<()> {
         let mut st = self.lock();
         let (parent, name) = MemState::split(path)?;
-        st.dir_mut(&parent)?.live.remove(&name).map(|_| ()).ok_or_else(|| not_found(path))
+        st.dir_mut(&parent)?
+            .live
+            .remove(&name)
+            .map(|_| ())
+            .ok_or_else(|| not_found(path))
     }
 
     fn sync_dir(&self, path: &Path) -> Result<()> {
@@ -534,6 +608,38 @@ impl FileSystem for MemFs {
         let dir = st.dir_mut(path)?;
         dir.durable = dir.live.clone();
         Ok(())
+    }
+
+    fn lock_file(&self, path: &Path) -> Result<FileLock> {
+        let mut st = self.lock();
+        let (parent, _) = MemState::split(path)?;
+        st.dir_mut(&parent)?;
+        if !st.locks.insert(path.to_path_buf()) {
+            return Err(Error::Locked(path.display().to_string()));
+        }
+        let generation = st.generation;
+        Ok(FileLock::new(MemLockGuard {
+            fs: self.clone(),
+            path: path.to_path_buf(),
+            generation,
+        }))
+    }
+}
+
+struct MemLockGuard {
+    fs: MemFs,
+    path: PathBuf,
+    generation: u64,
+}
+
+impl Drop for MemLockGuard {
+    fn drop(&mut self) {
+        let mut st = self.fs.lock();
+        // After a simulated crash the lock was already released, and a new
+        // owner may hold it; only release a lock we still own.
+        if st.generation == self.generation {
+            st.locks.remove(&self.path);
+        }
     }
 }
 
@@ -573,7 +679,10 @@ mod tests {
         let mut buf = [0u8; 5];
         r.read_exact_at(&mut buf, 6).unwrap();
         assert_eq!(&buf, b"world");
-        assert!(r.read_exact_at(&mut buf, 8).is_err(), "short read must fail");
+        assert!(
+            r.read_exact_at(&mut buf, 8).is_err(),
+            "short read must fail"
+        );
 
         let b = root.join("b.log");
         fs.rename(&a, &b).unwrap();
@@ -585,9 +694,16 @@ mod tests {
         assert!(fs.list_dir(root).unwrap().is_empty());
         assert!(fs.remove_file(&b).is_err());
         assert!(fs.open_sequential(&b).is_err());
+
+        let lock_path = root.join("LOCK");
+        let guard = fs.lock_file(&lock_path).unwrap();
+        assert!(matches!(fs.lock_file(&lock_path), Err(Error::Locked(_))));
+        drop(guard);
+        drop(fs.lock_file(&lock_path).unwrap());
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "real file I/O; Miri's Windows shim lacks append mode")]
     fn std_fs_contract() {
         let dir = std::env::temp_dir().join(format!("ferrite-core-fs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -634,10 +750,25 @@ mod tests {
         w.append(b"MANIFEST-1").unwrap();
         w.sync().unwrap();
         fs.sync_dir(root).unwrap();
-        fs.rename(&root.join("CURRENT.tmp"), &root.join("CURRENT")).unwrap();
+        fs.rename(&root.join("CURRENT.tmp"), &root.join("CURRENT"))
+            .unwrap();
 
         fs.crash(CrashMode::DropUnsynced);
         assert_eq!(fs.list_dir(root).unwrap(), vec!["CURRENT.tmp".to_string()]);
+    }
+
+    #[test]
+    fn crash_releases_locks_and_stale_guards_are_harmless() {
+        let fs = MemFs::new();
+        let root = Path::new("/db");
+        fs.create_dir_all(root).unwrap();
+        let lock_path = root.join("LOCK");
+        let stale = fs.lock_file(&lock_path).unwrap();
+        fs.crash(CrashMode::DropUnsynced);
+        let fresh = fs.lock_file(&lock_path).unwrap();
+        drop(stale); // must not release the new owner's lock
+        assert!(fs.lock_file(&lock_path).is_err());
+        drop(fresh);
     }
 
     #[test]
