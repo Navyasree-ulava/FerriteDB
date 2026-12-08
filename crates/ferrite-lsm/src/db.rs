@@ -77,7 +77,7 @@ impl Db {
     ) -> Result<Db> {
         let dir = path.as_ref().to_path_buf();
         if opts.create_if_missing {
-            fs.create_dir_all(&dir)?;
+            create_dir_durably(fs.as_ref(), &dir)?;
         } else if !fs.exists(&dir) {
             return Err(Error::invalid_argument(format!(
                 "{} does not exist",
@@ -96,6 +96,22 @@ impl Db {
         if !exists && !opts.create_if_missing {
             return Err(Error::invalid_argument(format!(
                 "no database in {}",
+                dir.display()
+            )));
+        }
+        // Tables and WALs are only created once CURRENT is durable, so finding
+        // them without it means CURRENT was lost. Creating a new database here
+        // would delete them as obsolete.
+        if !exists
+            && fs.list_dir(&dir)?.iter().any(|name| {
+                matches!(
+                    FileKind::parse(name),
+                    Some(FileKind::Wal(_) | FileKind::Table(_))
+                )
+            })
+        {
+            return Err(Error::corruption(format!(
+                "{} holds database files but no CURRENT",
                 dir.display()
             )));
         }
@@ -372,6 +388,21 @@ impl Db {
     pub fn num_table_files(&self) -> usize {
         self.read_view().1.version.num_files()
     }
+}
+
+/// Creates `dir` and syncs the parent of every directory this had to create,
+/// so that a power failure cannot make the whole database disappear.
+fn create_dir_durably(fs: &dyn FileSystem, dir: &Path) -> Result<()> {
+    // A filesystem root has no parent and is never created here.
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|p| p.parent().is_some() && !fs.exists(p))
+        .collect();
+    fs.create_dir_all(dir)?;
+    for parent in missing.iter().filter_map(|p| p.parent()) {
+        fs.sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 /// Inserts a batch's entries; returns the last sequence number used.

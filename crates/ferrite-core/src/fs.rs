@@ -236,6 +236,12 @@ impl FileSystem for StdFs {
 
     #[cfg(unix)]
     fn sync_dir(&self, path: &Path) -> Result<()> {
+        // `Path::parent` of a bare relative name is empty, meaning ".".
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
         Ok(File::open(path)?.sync_all()?)
     }
 

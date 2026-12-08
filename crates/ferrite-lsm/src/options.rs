@@ -16,7 +16,8 @@ pub enum Durability {
     /// Write to the OS page cache before acknowledging. Survives a process
     /// crash, but not power loss or a kernel panic.
     Buffered,
-    /// Skip the WAL entirely. Unflushed writes are lost on any crash. For
+    /// Skip the WAL entirely. Writes not yet flushed are lost on a crash and
+    /// also when the database is closed; call `Db::flush` to keep them. For
     /// bulk loads that can be redone.
     None,
 }
