@@ -302,3 +302,101 @@ fn concurrent_readers_with_one_writer() {
     });
     assert_eq!(scan_all(&db).len(), 500);
 }
+
+fn tiny_levels() -> Options {
+    Options {
+        level0_file_compaction_trigger: 2,
+        max_bytes_for_level_base: 8 * 1024,
+        level_size_multiplier: 2,
+        target_file_size: 4 * 1024,
+        block_size: 512,
+        ..small_buffer()
+    }
+}
+
+fn table_files(fs: &MemFs) -> usize {
+    let names = fs.list_dir(Path::new(DIR)).unwrap();
+    names.iter().filter(|n| n.ends_with(".sst")).count()
+}
+
+#[test]
+fn compaction_moves_data_down_and_keeps_it_readable() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, tiny_levels());
+    let mut model = std::collections::BTreeMap::new();
+    for i in 0..6000u32 {
+        // A scattered order, so that files at every level overlap new data.
+        let key = format!("k{:04}", (i * 7919) % 1500).into_bytes();
+        if i % 11 == 0 {
+            db.delete(&key).unwrap();
+            model.remove(&key);
+        } else {
+            db.put(&key, i.to_le_bytes()).unwrap();
+            model.insert(key, i.to_le_bytes().to_vec());
+        }
+    }
+    let levels = db.level_file_counts();
+    assert!(levels[0] < 2, "L0 within its trigger: {levels:?}");
+    assert!(
+        levels[2..].iter().sum::<usize>() > 0,
+        "data reached deeper levels: {levels:?}"
+    );
+    assert_eq!(table_files(&fs), db.num_table_files(), "no obsolete tables");
+    let check = |db: &Db| {
+        assert_eq!(scan_all(db), model.clone().into_iter().collect::<Vec<_>>());
+        for i in 0..1500u32 {
+            let key = format!("k{i:04}").into_bytes();
+            assert_eq!(db.get(&key).unwrap(), model.get(&key).cloned(), "k{i:04}");
+        }
+    };
+    check(&db);
+    drop(db);
+    check(&open(&fs, tiny_levels()));
+}
+
+#[test]
+fn compaction_keeps_files_that_an_open_scan_reads() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, tiny_levels());
+    for i in 0..500u32 {
+        db.put(format!("k{i:04}"), "old").unwrap();
+    }
+    db.flush().unwrap();
+    let it = db.scan::<&str>(..).unwrap();
+    for round in 0..4 {
+        for i in 0..500u32 {
+            db.put(format!("k{i:04}"), format!("new{round}")).unwrap();
+        }
+    }
+    db.flush().unwrap();
+    assert!(
+        table_files(&fs) > db.num_table_files(),
+        "the scan pins files"
+    );
+    let got: Vec<_> = it.map(Result::unwrap).collect();
+    assert_eq!(got.len(), 500);
+    assert!(got.iter().all(|(_, v)| v == b"old"));
+    // The scan is gone, so the next cleanup removes what it pinned.
+    db.put("x", "y").unwrap();
+    db.flush().unwrap();
+    assert_eq!(table_files(&fs), db.num_table_files());
+}
+
+#[test]
+fn compaction_works_on_the_real_file_system() {
+    let dir = std::env::temp_dir().join(format!("ferrite-compaction-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for round in 0..2u32 {
+        let db = Db::open(&dir, tiny_levels()).unwrap();
+        for i in 0..1500u32 {
+            db.put(
+                format!("k{:04}", (i * 7919) % 500),
+                (round, i).0.to_le_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(scan_all(&db).len(), 500);
+        assert!(db.level_file_counts()[1..].iter().sum::<usize>() > 0);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

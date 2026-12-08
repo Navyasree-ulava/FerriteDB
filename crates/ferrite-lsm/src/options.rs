@@ -41,6 +41,14 @@ pub struct Options {
     pub bloom_bits_per_key: u32,
     /// Block cache capacity in bytes. (Phase 2; currently ignored.)
     pub block_cache_bytes: usize,
+    /// Number of L0 files that triggers compacting them into L1.
+    pub level0_file_compaction_trigger: usize,
+    /// Size limit of L1 in bytes.
+    pub max_bytes_for_level_base: u64,
+    /// How many times larger each level below L1 may be than the one above.
+    pub level_size_multiplier: u64,
+    /// Size at which compaction starts a new output file, in bytes.
+    pub target_file_size: u64,
     /// How WAL damage is handled when recovering.
     pub wal_recovery_mode: RecoveryMode,
 }
@@ -55,6 +63,10 @@ impl Default for Options {
             block_size: 4 * 1024,
             bloom_bits_per_key: 10,
             block_cache_bytes: 64 * 1024 * 1024,
+            level0_file_compaction_trigger: 4,
+            max_bytes_for_level_base: 256 * 1024 * 1024,
+            level_size_multiplier: 10,
+            target_file_size: 32 * 1024 * 1024,
             wal_recovery_mode: RecoveryMode::default(),
         }
     }

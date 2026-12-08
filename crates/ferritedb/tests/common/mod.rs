@@ -17,11 +17,15 @@ pub fn open(fs: &Arc<MemFs>, opts: Options) -> Result<Db> {
     Db::open_with_fs(fs.clone() as Arc<dyn FileSystem>, DIR, opts)
 }
 
-/// Options small enough that short workloads flush many times.
+/// Options small enough that short workloads flush and compact many times.
 pub fn small_options(write_buffer_size: usize) -> Options {
     let mut opts = Options::default();
     opts.write_buffer_size = write_buffer_size;
     opts.block_size = 128;
+    opts.level0_file_compaction_trigger = 2;
+    opts.max_bytes_for_level_base = 2 * 1024;
+    opts.level_size_multiplier = 2;
+    opts.target_file_size = 1024;
     opts
 }
 

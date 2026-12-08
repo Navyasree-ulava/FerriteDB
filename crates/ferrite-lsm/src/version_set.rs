@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ferrite_core::fs::FileSystem;
 use ferrite_core::{Error, Result, SeqNo};
@@ -47,8 +47,17 @@ impl Version {
             next.files[*level].push(Arc::new(f.clone()));
         }
         next.files[0].sort_by_key(|f| f.number);
-        for level in &mut next.files[1..] {
+        for (n, level) in next.files.iter_mut().enumerate().skip(1) {
             level.sort_by(|a, b| a.smallest.cmp(&b.smallest));
+            // Reads rely on a level below L0 holding each key in one file.
+            if level
+                .windows(2)
+                .any(|w| w[0].largest.user_key() >= w[1].smallest.user_key())
+            {
+                return Err(Error::corruption(format!(
+                    "version edit leaves overlapping files at level {n}"
+                )));
+            }
         }
         Ok(next)
     }
@@ -65,6 +74,8 @@ pub struct VersionSet {
     fs: Arc<dyn FileSystem>,
     dir: PathBuf,
     current: Arc<Version>,
+    /// Superseded versions that readers may still hold.
+    old: Vec<Weak<Version>>,
     next_file_number: u64,
     log_number: u64,
     last_sequence: SeqNo,
@@ -155,6 +166,7 @@ impl VersionSet {
             fs,
             dir: dir.to_path_buf(),
             current: Arc::new(version),
+            old: Vec::new(),
             next_file_number,
             log_number,
             last_sequence,
@@ -174,6 +186,8 @@ impl VersionSet {
         let next = self.current.apply(&edit)?;
         self.manifest.add_record(&edit.encode())?;
         self.manifest.sync()?;
+        self.old.retain(|v| v.strong_count() > 0);
+        self.old.push(Arc::downgrade(&self.current));
         self.current = Arc::new(next);
         if let Some(n) = edit.log_number {
             self.log_number = n;
@@ -212,15 +226,22 @@ impl VersionSet {
         self.manifest_number
     }
 
-    /// Numbers of every file the current state needs: live tables and the
-    /// active MANIFEST. (Live WALs are decided by `log_number`.)
+    /// Numbers of every file still needed: tables of the current version and
+    /// of older ones that readers hold, and the active MANIFEST. (Live WALs
+    /// are decided by `log_number`.)
     pub fn live_files(&self) -> HashSet<u64> {
         let mut live: HashSet<u64> = self
-            .current
-            .files
+            .old
             .iter()
-            .flatten()
-            .map(|f| f.number)
+            .filter_map(Weak::upgrade)
+            .chain([Arc::clone(&self.current)])
+            .flat_map(|v| {
+                v.files
+                    .iter()
+                    .flatten()
+                    .map(|f| f.number)
+                    .collect::<Vec<_>>()
+            })
             .collect();
         live.insert(self.manifest_number);
         live

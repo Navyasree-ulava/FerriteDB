@@ -15,6 +15,7 @@
 //!   they can see alive through compaction.
 
 pub mod batch;
+mod compaction;
 mod db;
 mod db_iter;
 pub mod filename;

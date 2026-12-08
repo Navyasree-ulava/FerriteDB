@@ -1,9 +1,9 @@
-//! The database: write path, flush, point reads and recovery.
+//! The database: write path, flush, compaction, point reads and recovery.
 //!
 //! # Phase 1 concurrency model
 //!
-//! * Writes (and flushes, which run inline when the memtable fills) are
-//!   serialized by the `write` mutex.
+//! * Writes (and flushes and compactions, which run inline when the memtable
+//!   fills) are serialized by the `write` mutex.
 //! * Reads never take that mutex. They load the visible sequence number,
 //!   then clone the current [`ReadView`] (memtable, immutable memtable,
 //!   version) from a briefly held `RwLock`.
@@ -25,6 +25,7 @@ use ferrite_sstable::{TableBuilder, TableOptions};
 use ferrite_wal::{LogReader, LogWriter};
 
 use crate::batch::{BatchEntry, WriteBatch};
+use crate::compaction::{self, CompactPointers, Compaction, Outputs};
 use crate::filename::{FileKind, LOCK};
 use crate::options::{Durability, Options};
 use crate::table_cache::TableCache;
@@ -45,6 +46,7 @@ struct WriteState {
     wal: LogWriter,
     versions: VersionSet,
     last_seq: SeqNo,
+    compact_pointers: CompactPointers,
     /// Set after a failed WAL or MANIFEST write; the database then refuses
     /// writes, because its on-disk state may no longer match memory.
     bg_error: Option<Error>,
@@ -174,6 +176,7 @@ impl Db {
                 wal,
                 versions,
                 last_seq,
+                compact_pointers: CompactPointers::default(),
                 bg_error: None,
             }),
             visible_seq: AtomicU64::new(last_seq.get()),
@@ -276,7 +279,9 @@ impl Db {
         if w.mem.is_empty() {
             return Ok(());
         }
-        let result = self.try_flush(w);
+        let result = self
+            .try_flush(w)
+            .and_then(|()| self.compact_while_needed(w));
         if let Err(e) = &result {
             w.bg_error = Some(e.clone());
         }
@@ -321,6 +326,46 @@ impl Db {
         Ok(())
     }
 
+    /// Compacts until every level is within its limit.
+    fn compact_while_needed(&self, w: &mut WriteState) -> Result<()> {
+        loop {
+            // Bound to a statement so the version is released immediately;
+            // holding it would keep the replaced files from being deleted.
+            let picked = compaction::pick(&w.versions.current(), &self.opts, &w.compact_pointers);
+            let Some(c) = picked else { break };
+            self.compact(w, c)?;
+        }
+        Ok(())
+    }
+
+    fn compact(&self, w: &mut WriteState, c: Compaction) -> Result<()> {
+        let outputs = if c.is_trivial_move() {
+            vec![(*c.inputs[0]).clone()]
+        } else {
+            let versions = &mut w.versions;
+            let outputs = Outputs {
+                fs: self.fs.as_ref(),
+                dir: &self.dir,
+                opts: &self.opts,
+                new_file_number: &mut || versions.new_file_number(),
+            }
+            .merge(&c, &self.tables)?;
+            // The new names must be durable before the MANIFEST uses them.
+            self.fs.sync_dir(&self.dir)?;
+            outputs
+        };
+        w.versions.log_and_apply(c.edit(outputs))?;
+        w.compact_pointers[c.level] = c.pointer();
+        self.publish_view(ReadView {
+            mem: Arc::clone(&w.mem),
+            imm: None,
+            version: w.versions.current(),
+        });
+        // Failure here only leaves garbage for later.
+        let _ = self.remove_obsolete(&w.versions);
+        Ok(())
+    }
+
     fn wal_path(&self, number: u64) -> PathBuf {
         self.dir.join(FileKind::Wal(number).file_name())
     }
@@ -342,6 +387,9 @@ impl Db {
                 Some(FileKind::Current | FileKind::Lock) | None => false,
             };
             if obsolete {
+                if let Some(FileKind::Table(n)) = FileKind::parse(&name) {
+                    self.tables.evict(n);
+                }
                 self.fs.remove_file(&self.dir.join(&name))?;
             }
         }
@@ -360,7 +408,7 @@ impl Db {
             }
         }
         let target = InternalKey::for_lookup(key, seq);
-        // L0 newest first, then deeper levels (empty until Phase 2).
+        // L0 newest first, then deeper levels, which hold older data.
         let files = view.version.files[0]
             .iter()
             .rev()
@@ -382,6 +430,12 @@ impl Db {
             }
         }
         Ok(None)
+    }
+
+    /// Number of live table files at each level (diagnostics and tests).
+    pub fn level_file_counts(&self) -> [usize; crate::NUM_LEVELS] {
+        let view = self.read_view().1;
+        std::array::from_fn(|level| view.version.files[level].len())
     }
 
     /// Number of live table files (diagnostics and tests).
@@ -445,13 +499,7 @@ fn write_level0_table(
             builder.add(it.key(), it.value())?;
             it.next();
         }
-        let props = builder.finish()?;
-        Ok(FileMetaData {
-            number,
-            file_size: props.file_size,
-            smallest: InternalKey::from_encoded(props.smallest)?,
-            largest: InternalKey::from_encoded(props.largest)?,
-        })
+        compaction::finish(number, builder)
     };
     build().inspect_err(|_| {
         let _ = fs.remove_file(&path);

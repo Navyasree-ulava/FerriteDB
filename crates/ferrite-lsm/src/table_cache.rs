@@ -40,6 +40,11 @@ impl TableCache {
         Ok(Arc::clone(self.lock().entry(number).or_insert(table)))
     }
 
+    /// Forgets a table whose file has been deleted.
+    pub(crate) fn evict(&self, number: u64) {
+        self.lock().remove(&number);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<Table>>> {
         self.tables.lock().unwrap_or_else(|e| e.into_inner())
     }
