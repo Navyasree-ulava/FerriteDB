@@ -3,23 +3,21 @@
 //! This is the public API crate. Engine internals live in the `ferrite-*`
 //! crates and are not part of the stable surface.
 //!
-//! > **Status:** Phase 0. [`Options`], [`Durability`] and [`WriteBatch`]
-//! > define the API shape; `Db` itself (open, get, put, delete, scan) arrives
-//! > in Phase 1.
+//! ```no_run
+//! use ferritedb::{Db, Options};
 //!
-//! # Planned API (Phase 1)
-//!
-//! ```text
+//! # fn main() -> ferritedb::Result<()> {
 //! let db = Db::open("path/to/db", Options::default())?;
 //! db.put(b"key", b"value")?;
 //! assert_eq!(db.get(b"key")?.as_deref(), Some(&b"value"[..]));
 //! db.delete(b"key")?;
-//! for entry in db.scan(b"a".to_vec()..b"m".to_vec())? { let (k, v) = entry?; }
+//! # Ok(())
+//! # }
 //! ```
+//!
+//! Status: Phase 1 (single writer, no compaction, bloom filters or block
+//! cache yet). See `docs/ROADMAP.md`.
 
-mod batch;
-mod options;
-
-pub use batch::{BatchOp, WriteBatch};
+pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};
-pub use options::{Durability, Options};
+pub use ferrite_lsm::{BatchEntry, Db, Durability, Options, RecoveryMode, WriteBatch};

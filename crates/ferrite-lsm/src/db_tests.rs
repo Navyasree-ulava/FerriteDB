@@ -1,0 +1,304 @@
+//! Unit tests for `Db`: write path, reads, flush, scans and recovery.
+//! The randomized model, crash and corruption suites live in
+//! `crates/ferritedb/tests`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ferrite_core::Error;
+use ferrite_core::fs::{CrashMode, FileSystem, MemFs};
+
+use crate::{Db, Durability, Options, WriteBatch};
+
+const DIR: &str = "/db";
+
+fn open(fs: &Arc<MemFs>, opts: Options) -> Db {
+    Db::open_with_fs(fs.clone() as Arc<dyn FileSystem>, DIR, opts).unwrap()
+}
+
+fn small_buffer() -> Options {
+    Options {
+        write_buffer_size: 4 * 1024,
+        ..Options::default()
+    }
+}
+
+fn scan_all(db: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
+    db.scan::<&[u8]>(..)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn put_get_delete_overwrite() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, Options::default());
+    assert_eq!(db.get("a").unwrap(), None);
+    db.put("a", "1").unwrap();
+    db.put("b", "2").unwrap();
+    db.put("a", "3").unwrap();
+    assert_eq!(db.get("a").unwrap().as_deref(), Some(&b"3"[..]));
+    db.delete("b").unwrap();
+    assert_eq!(db.get("b").unwrap(), None);
+    db.delete("missing").unwrap();
+    db.put("empty", "").unwrap();
+    assert_eq!(db.get("empty").unwrap(), Some(vec![]));
+}
+
+#[test]
+fn batches_apply_in_order() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, Options::default());
+    let mut b = WriteBatch::new();
+    b.put("k", "v1").put("k", "v2").delete("x").put("y", "1");
+    db.write(&b).unwrap();
+    db.write(&WriteBatch::new()).unwrap();
+    assert_eq!(db.get("k").unwrap().as_deref(), Some(&b"v2"[..]));
+    assert_eq!(scan_all(&db).len(), 2);
+}
+
+#[test]
+fn reads_see_flushed_tables_and_tombstones_shadow_them() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, Options::default());
+    db.put("a", "old").unwrap();
+    db.put("b", "keep").unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.num_table_files(), 1);
+    db.delete("a").unwrap();
+    db.put("c", "new").unwrap();
+    assert_eq!(
+        db.get("a").unwrap(),
+        None,
+        "memtable tombstone hides table value"
+    );
+    assert_eq!(db.get("b").unwrap().as_deref(), Some(&b"keep"[..]));
+    db.flush().unwrap();
+    assert_eq!(db.num_table_files(), 2);
+    assert_eq!(
+        db.get("a").unwrap(),
+        None,
+        "newer L0 tombstone hides older table"
+    );
+    assert_eq!(db.get("zzz").unwrap(), None);
+    db.flush().unwrap(); // empty memtable: no new table
+    assert_eq!(db.num_table_files(), 2);
+}
+
+#[test]
+fn small_write_buffer_flushes_automatically() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, small_buffer());
+    for i in 0..2000u32 {
+        db.put(format!("key{i:05}"), format!("value{i}")).unwrap();
+    }
+    assert!(db.num_table_files() > 5, "got {}", db.num_table_files());
+    for i in (0..2000u32).step_by(37) {
+        assert_eq!(
+            db.get(format!("key{i:05}")).unwrap(),
+            Some(format!("value{i}").into_bytes())
+        );
+    }
+    assert_eq!(scan_all(&db).len(), 2000);
+}
+
+#[test]
+fn scan_merges_sources_and_respects_bounds() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, Options::default());
+    for k in ["a", "b", "c", "d"] {
+        db.put(k, "t1").unwrap();
+    }
+    db.flush().unwrap();
+    db.put("b", "t2").unwrap();
+    db.delete("c").unwrap();
+    db.put("e", "t2").unwrap();
+
+    let keys = |r: Vec<(Vec<u8>, Vec<u8>)>| {
+        r.into_iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    String::from_utf8(k).unwrap(),
+                    String::from_utf8(v).unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(scan_all(&db)), ["a=t1", "b=t2", "d=t1", "e=t2"]);
+    let r: Vec<_> = db.scan("b".."e").unwrap().map(Result::unwrap).collect();
+    assert_eq!(keys(r), ["b=t2", "d=t1"]);
+    let r: Vec<_> = db.scan("b"..="e").unwrap().map(Result::unwrap).collect();
+    assert_eq!(keys(r), ["b=t2", "d=t1", "e=t2"]);
+    use std::ops::Bound::{Excluded, Unbounded};
+    let r: Vec<_> = db
+        .scan::<&str>((Excluded("b"), Unbounded))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(keys(r), ["d=t1", "e=t2"]);
+}
+
+#[test]
+fn scan_is_a_snapshot() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, small_buffer());
+    db.put("a", "1").unwrap();
+    db.put("b", "1").unwrap();
+    let it = db.scan::<&str>(..).unwrap();
+    db.put("a", "2").unwrap();
+    db.delete("b").unwrap();
+    db.put("c", "2").unwrap();
+    for i in 0..500u32 {
+        db.put(format!("z{i:04}"), [0u8; 64]).unwrap(); // force flushes mid-scan
+    }
+    let got: Vec<_> = it.map(Result::unwrap).collect();
+    assert_eq!(
+        got,
+        vec![
+            (b"a".to_vec(), b"1".to_vec()),
+            (b"b".to_vec(), b"1".to_vec())
+        ]
+    );
+}
+
+#[test]
+fn reopen_recovers_wal_and_tables() {
+    let fs = Arc::new(MemFs::new());
+    {
+        let db = open(&fs, small_buffer());
+        for i in 0..1000u32 {
+            db.put(format!("k{i:04}"), format!("v{i}")).unwrap();
+        }
+        db.delete("k0005").unwrap();
+        db.put("tail", "in-wal-only").unwrap();
+    }
+    for _ in 0..2 {
+        let db = open(&fs, small_buffer());
+        assert_eq!(
+            db.get("tail").unwrap().as_deref(),
+            Some(&b"in-wal-only"[..])
+        );
+        assert_eq!(db.get("k0005").unwrap(), None);
+        assert_eq!(db.get("k0999").unwrap().as_deref(), Some(&b"v999"[..]));
+        assert_eq!(scan_all(&db).len(), 1000);
+        // New writes after recovery get fresh sequence numbers and win.
+        db.put("k0001", "updated").unwrap();
+        assert_eq!(db.get("k0001").unwrap().as_deref(), Some(&b"updated"[..]));
+    }
+}
+
+#[test]
+fn obsolete_files_are_removed() {
+    let fs = Arc::new(MemFs::new());
+    {
+        let db = open(&fs, small_buffer());
+        for i in 0..1000u32 {
+            db.put(format!("k{i:04}"), "v").unwrap();
+        }
+    }
+    let _db = open(&fs, Options::default());
+    let names = fs.list_dir(Path::new(DIR)).unwrap();
+    let logs = names.iter().filter(|n| n.ends_with(".log")).count();
+    let manifests = names.iter().filter(|n| n.starts_with("MANIFEST")).count();
+    assert_eq!(logs, 1, "{names:?}");
+    assert_eq!(manifests, 1, "{names:?}");
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+}
+
+#[test]
+fn sync_writes_survive_crash() {
+    let fs = Arc::new(MemFs::new());
+    {
+        let db = open(
+            &fs,
+            Options {
+                durability: Durability::Sync,
+                ..small_buffer()
+            },
+        );
+        for i in 0..300u32 {
+            db.put(format!("k{i:04}"), format!("v{i}")).unwrap();
+        }
+        fs.crash(CrashMode::DropUnsynced);
+    }
+    let db = open(&fs, Options::default());
+    assert_eq!(scan_all(&db).len(), 300);
+}
+
+#[test]
+fn unsynced_writes_lose_only_a_suffix() {
+    let fs = Arc::new(MemFs::new());
+    {
+        let db = open(
+            &fs,
+            Options {
+                durability: Durability::Buffered,
+                ..small_buffer()
+            },
+        );
+        for i in 0..300u32 {
+            db.put(format!("k{i:04}"), "v").unwrap();
+        }
+        fs.crash(CrashMode::DropUnsynced);
+    }
+    let db = open(&fs, Options::default());
+    let keys: Vec<Vec<u8>> = scan_all(&db).into_iter().map(|e| e.0).collect();
+    let expected: Vec<Vec<u8>> = (0..keys.len() as u32)
+        .map(|i| format!("k{i:04}").into_bytes())
+        .collect();
+    assert_eq!(
+        keys, expected,
+        "recovered state must be a prefix of the writes"
+    );
+}
+
+#[test]
+fn second_open_is_locked_and_missing_db_is_rejected() {
+    let fs = Arc::new(MemFs::new());
+    let _db = open(&fs, Options::default());
+    let err =
+        Db::open_with_fs(fs.clone() as Arc<dyn FileSystem>, DIR, Options::default()).unwrap_err();
+    assert!(matches!(err, Error::Locked(_)), "{err:?}");
+
+    let opts = Options {
+        create_if_missing: false,
+        ..Options::default()
+    };
+    assert!(Db::open_with_fs(fs.clone() as Arc<dyn FileSystem>, "/other", opts).is_err());
+    let opts = Options {
+        error_if_exists: true,
+        ..Options::default()
+    };
+    drop(_db);
+    assert!(Db::open_with_fs(fs as Arc<dyn FileSystem>, DIR, opts).is_err());
+}
+
+#[test]
+fn concurrent_readers_with_one_writer() {
+    let fs = Arc::new(MemFs::new());
+    let db = Arc::new(open(&fs, small_buffer()));
+    std::thread::scope(|s| {
+        let w = db.clone();
+        s.spawn(move || {
+            for i in 0..3000u32 {
+                w.put(format!("k{:04}", i % 500), i.to_le_bytes()).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            let r = db.clone();
+            s.spawn(move || {
+                for _ in 0..50 {
+                    let entries = scan_all(&r);
+                    assert!(
+                        entries.windows(2).all(|w| w[0].0 < w[1].0),
+                        "sorted, unique keys"
+                    );
+                    let _ = r.get("k0042").unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(scan_all(&db).len(), 500);
+}

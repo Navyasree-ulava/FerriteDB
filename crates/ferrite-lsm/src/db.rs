@@ -1,0 +1,428 @@
+//! The database: write path, flush, point reads and recovery.
+//!
+//! # Phase 1 concurrency model
+//!
+//! * Writes (and flushes, which run inline when the memtable fills) are
+//!   serialized by the `write` mutex.
+//! * Reads never take that mutex. They load the visible sequence number,
+//!   then clone the current [`ReadView`] (memtable, immutable memtable,
+//!   version) from a briefly held `RwLock`.
+//!
+//! Loading the sequence number *before* the view is what keeps reads
+//! consistent: every entry at or below that sequence number was already in a
+//! memtable of the view being published at that time, and a flush swaps the
+//! view atomically (it never drops data from it).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+use ferrite_core::fs::{FileLock, FileSystem, StdFs};
+use ferrite_core::key::ParsedInternalKey;
+use ferrite_core::{Error, InternalKey, Result, SeqNo, ValueKind};
+use ferrite_memtable::{Lookup, MemTable};
+use ferrite_sstable::{TableBuilder, TableOptions};
+use ferrite_wal::{LogReader, LogWriter};
+
+use crate::batch::{BatchEntry, WriteBatch};
+use crate::filename::{FileKind, LOCK};
+use crate::options::{Durability, Options};
+use crate::table_cache::TableCache;
+use crate::version_edit::{FileMetaData, VersionEdit};
+use crate::version_set::{Version, VersionSet};
+
+/// What a reader needs: an immutable snapshot of the data sources.
+#[derive(Debug)]
+pub(crate) struct ReadView {
+    pub(crate) mem: Arc<MemTable>,
+    pub(crate) imm: Option<Arc<MemTable>>,
+    pub(crate) version: Arc<Version>,
+}
+
+#[derive(Debug)]
+struct WriteState {
+    mem: Arc<MemTable>,
+    wal: LogWriter,
+    versions: VersionSet,
+    last_seq: SeqNo,
+    /// Set after a failed WAL or MANIFEST write; the database then refuses
+    /// writes, because its on-disk state may no longer match memory.
+    bg_error: Option<Error>,
+}
+
+/// An open database. Share it between threads with `Arc<Db>`.
+#[derive(Debug)]
+pub struct Db {
+    fs: Arc<dyn FileSystem>,
+    dir: PathBuf,
+    opts: Options,
+    write: Mutex<WriteState>,
+    view: RwLock<Arc<ReadView>>,
+    visible_seq: AtomicU64,
+    pub(crate) tables: TableCache,
+    _lock: FileLock,
+}
+
+impl Db {
+    /// Opens (or creates) the database at `path` on the real file system.
+    pub fn open(path: impl AsRef<Path>, opts: Options) -> Result<Db> {
+        Self::open_with_fs(Arc::new(StdFs), path, opts)
+    }
+
+    /// Opens the database at `path` on the given file system.
+    pub fn open_with_fs(
+        fs: Arc<dyn FileSystem>,
+        path: impl AsRef<Path>,
+        opts: Options,
+    ) -> Result<Db> {
+        let dir = path.as_ref().to_path_buf();
+        if opts.create_if_missing {
+            fs.create_dir_all(&dir)?;
+        } else if !fs.exists(&dir) {
+            return Err(Error::invalid_argument(format!(
+                "{} does not exist",
+                dir.display()
+            )));
+        }
+        let lock = fs.lock_file(&dir.join(LOCK))?;
+
+        let exists = fs.exists(&dir.join(crate::filename::CURRENT));
+        if exists && opts.error_if_exists {
+            return Err(Error::invalid_argument(format!(
+                "{} already exists",
+                dir.display()
+            )));
+        }
+        if !exists && !opts.create_if_missing {
+            return Err(Error::invalid_argument(format!(
+                "no database in {}",
+                dir.display()
+            )));
+        }
+        let mut versions = if exists {
+            VersionSet::recover(Arc::clone(&fs), &dir)?
+        } else {
+            VersionSet::create(Arc::clone(&fs), &dir)?
+        };
+
+        // Replay WAL files that are not yet covered by tables, in order.
+        let mem = Arc::new(MemTable::new());
+        let mut last_seq = versions.last_sequence();
+        let mut wals: Vec<u64> = fs
+            .list_dir(&dir)?
+            .iter()
+            .filter_map(|name| match FileKind::parse(name) {
+                Some(FileKind::Wal(n)) if n >= versions.log_number() => Some(n),
+                _ => None,
+            })
+            .collect();
+        wals.sort_unstable();
+        for n in &wals {
+            let file = fs.open_sequential(&dir.join(FileKind::Wal(*n).file_name()))?;
+            let mut reader = LogReader::new(file, opts.wal_recovery_mode);
+            while let Some(record) = reader.read_record()? {
+                let batch = WriteBatch::from_encoded(record)?;
+                last_seq = last_seq.max(apply_to_memtable(&mem, &batch)?);
+            }
+        }
+
+        // Persist recovered data, start a fresh WAL, and record both.
+        let tables = TableCache::new(Arc::clone(&fs), dir.clone());
+        let mut edit = VersionEdit {
+            last_sequence: Some(last_seq),
+            ..VersionEdit::default()
+        };
+        if !mem.is_empty() {
+            let number = versions.new_file_number();
+            edit.new_files.push((
+                0,
+                write_level0_table(fs.as_ref(), &dir, &opts, &mem, number)?,
+            ));
+        }
+        let wal_number = versions.new_file_number();
+        let wal = LogWriter::new(fs.create(&dir.join(FileKind::Wal(wal_number).file_name()))?);
+        fs.sync_dir(&dir)?;
+        edit.log_number = Some(wal_number);
+        versions.log_and_apply(edit)?;
+
+        let active = Arc::new(MemTable::new());
+        let view = ReadView {
+            mem: Arc::clone(&active),
+            imm: None,
+            version: versions.current(),
+        };
+        let db = Db {
+            view: RwLock::new(Arc::new(view)),
+            write: Mutex::new(WriteState {
+                mem: active,
+                wal,
+                versions,
+                last_seq,
+                bg_error: None,
+            }),
+            visible_seq: AtomicU64::new(last_seq.get()),
+            fs,
+            dir,
+            opts,
+            tables,
+            _lock: lock,
+        };
+        db.delete_obsolete_files()?;
+        Ok(db)
+    }
+
+    fn lock_write(&self) -> MutexGuard<'_, WriteState> {
+        self.write.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn read_view(&self) -> (SeqNo, Arc<ReadView>) {
+        // Order matters; see the module docs.
+        let seq = SeqNo::new(self.visible_seq.load(Ordering::Acquire)).expect("valid seqno");
+        let view = Arc::clone(&self.view.read().unwrap_or_else(|e| e.into_inner()));
+        (seq, view)
+    }
+
+    fn publish_view(&self, view: ReadView) {
+        *self.view.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(view);
+    }
+
+    /// Sets `key` to `value` with the default durability.
+    pub fn put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<()> {
+        let mut b = WriteBatch::new();
+        b.put(key, value);
+        self.write(&b)
+    }
+
+    /// Removes `key` with the default durability.
+    pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<()> {
+        let mut b = WriteBatch::new();
+        b.delete(key);
+        self.write(&b)
+    }
+
+    /// Applies a batch atomically with the default durability.
+    pub fn write(&self, batch: &WriteBatch) -> Result<()> {
+        self.write_with(batch, self.opts.durability)
+    }
+
+    /// Applies a batch atomically with the given durability.
+    pub fn write_with(&self, batch: &WriteBatch, durability: Durability) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut w = self.lock_write();
+        if let Some(e) = &w.bg_error {
+            return Err(e.clone());
+        }
+        let first = w
+            .last_seq
+            .next()
+            .ok_or_else(|| Error::invalid_argument("sequence numbers exhausted"))?;
+        let last = SeqNo::new(first.get() + batch.len() as u64 - 1)
+            .ok_or_else(|| Error::invalid_argument("sequence numbers exhausted"))?;
+        let mut batch = batch.clone();
+        batch.set_sequence(first);
+
+        if durability != Durability::None {
+            let logged = w
+                .wal
+                .add_record(batch.encoded())
+                .and_then(|()| match durability {
+                    Durability::Sync => w.wal.sync(),
+                    _ => w.wal.flush(),
+                });
+            if let Err(e) = logged {
+                w.bg_error = Some(e.clone());
+                return Err(e);
+            }
+        }
+        apply_to_memtable(&w.mem, &batch)?;
+        w.last_seq = last;
+        self.visible_seq.store(last.get(), Ordering::Release);
+
+        if w.mem.approximate_memory_usage() >= self.opts.write_buffer_size {
+            self.flush_locked(&mut w)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the memtable to an L0 table, making all previous writes durable
+    /// regardless of the durability they were written with.
+    pub fn flush(&self) -> Result<()> {
+        let mut w = self.lock_write();
+        if let Some(e) = &w.bg_error {
+            return Err(e.clone());
+        }
+        self.flush_locked(&mut w)
+    }
+
+    fn flush_locked(&self, w: &mut WriteState) -> Result<()> {
+        if w.mem.is_empty() {
+            return Ok(());
+        }
+        let result = self.try_flush(w);
+        if let Err(e) = &result {
+            w.bg_error = Some(e.clone());
+        }
+        result
+    }
+
+    fn try_flush(&self, w: &mut WriteState) -> Result<()> {
+        // 1. Freeze the memtable and start a new WAL for later writes.
+        let wal_number = w.versions.new_file_number();
+        let new_wal = LogWriter::new(self.fs.create(&self.wal_path(wal_number))?);
+        let imm = std::mem::replace(&mut w.mem, Arc::new(MemTable::new()));
+        let version = w.versions.current();
+        self.publish_view(ReadView {
+            mem: Arc::clone(&w.mem),
+            imm: Some(Arc::clone(&imm)),
+            version,
+        });
+
+        // 2. Write the table; make it and the new WAL's name durable.
+        let table_number = w.versions.new_file_number();
+        let meta = write_level0_table(self.fs.as_ref(), &self.dir, &self.opts, &imm, table_number)?;
+        self.fs.sync_dir(&self.dir)?;
+
+        // 3. Commit: the table is live and older WALs are obsolete.
+        let edit = VersionEdit {
+            log_number: Some(wal_number),
+            last_sequence: Some(w.last_seq),
+            new_files: vec![(0, meta)],
+            ..VersionEdit::default()
+        };
+        w.versions.log_and_apply(edit)?;
+        let old_wal = std::mem::replace(&mut w.wal, new_wal);
+        drop(old_wal);
+        self.publish_view(ReadView {
+            mem: Arc::clone(&w.mem),
+            imm: None,
+            version: w.versions.current(),
+        });
+
+        // 4. Clean up. Failure here only leaves garbage for the next open.
+        let _ = self.remove_obsolete(&w.versions);
+        Ok(())
+    }
+
+    fn wal_path(&self, number: u64) -> PathBuf {
+        self.dir.join(FileKind::Wal(number).file_name())
+    }
+
+    fn delete_obsolete_files(&self) -> Result<()> {
+        let w = self.lock_write();
+        self.remove_obsolete(&w.versions)
+    }
+
+    /// Deletes files FerriteDB created that the current state no longer needs.
+    /// Unrecognized files are never touched.
+    fn remove_obsolete(&self, versions: &VersionSet) -> Result<()> {
+        let live = versions.live_files();
+        for name in self.fs.list_dir(&self.dir)? {
+            let obsolete = match FileKind::parse(&name) {
+                Some(FileKind::Wal(n)) => n < versions.log_number(),
+                Some(FileKind::Table(n)) | Some(FileKind::Manifest(n)) => !live.contains(&n),
+                Some(FileKind::Temp(_)) => true,
+                Some(FileKind::Current | FileKind::Lock) | None => false,
+            };
+            if obsolete {
+                self.fs.remove_file(&self.dir.join(&name))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the newest value of `key`.
+    pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
+        let key = key.as_ref();
+        let (seq, view) = self.read_view();
+        for mem in std::iter::once(&view.mem).chain(view.imm.as_ref()) {
+            match mem.get(key, seq) {
+                Lookup::Found(v) => return Ok(Some(v)),
+                Lookup::Deleted => return Ok(None),
+                Lookup::NotFound => {}
+            }
+        }
+        let target = InternalKey::for_lookup(key, seq);
+        // L0 newest first, then deeper levels (empty until Phase 2).
+        let files = view.version.files[0]
+            .iter()
+            .rev()
+            .chain(view.version.files[1..].iter().flatten());
+        for f in files {
+            if key < f.smallest.user_key() || key > f.largest.user_key() {
+                continue;
+            }
+            let table = self.tables.get(f.number)?;
+            if let Some((k, v)) = table.seek_entry(target.as_bytes())? {
+                let parsed = ParsedInternalKey::parse(&k)
+                    .ok_or_else(|| Error::corruption("malformed key in table"))?;
+                if parsed.user_key == key {
+                    return Ok(match parsed.kind {
+                        ValueKind::Put => Some(v),
+                        ValueKind::Delete => None,
+                    });
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Number of live table files (diagnostics and tests).
+    pub fn num_table_files(&self) -> usize {
+        self.read_view().1.version.num_files()
+    }
+}
+
+/// Inserts a batch's entries; returns the last sequence number used.
+fn apply_to_memtable(mem: &MemTable, batch: &WriteBatch) -> Result<SeqNo> {
+    let first = batch.sequence().get();
+    let mut last = SeqNo::ZERO;
+    for (i, entry) in batch.iter().enumerate() {
+        let seq = SeqNo::new(first + i as u64)
+            .ok_or_else(|| Error::corruption("batch sequence numbers overflow"))?;
+        match entry {
+            BatchEntry::Put { key, value } => mem.add(seq, ValueKind::Put, key, value),
+            BatchEntry::Delete { key } => mem.add(seq, ValueKind::Delete, key, &[]),
+        }
+        last = seq;
+    }
+    Ok(last)
+}
+
+/// Writes `mem` to table `number` and returns its metadata. The table file
+/// is synced; its directory entry is not.
+fn write_level0_table(
+    fs: &dyn FileSystem,
+    dir: &Path,
+    opts: &Options,
+    mem: &Arc<MemTable>,
+    number: u64,
+) -> Result<FileMetaData> {
+    use ferrite_core::iter::InternalIterator;
+
+    let path = dir.join(FileKind::Table(number).file_name());
+    let build = || -> Result<FileMetaData> {
+        let table_opts = TableOptions {
+            block_size: opts.block_size,
+            ..TableOptions::default()
+        };
+        let mut builder = TableBuilder::new(fs.create(&path)?, table_opts);
+        let mut it = mem.iter();
+        it.seek_to_first();
+        while it.valid() {
+            builder.add(it.key(), it.value())?;
+            it.next();
+        }
+        let props = builder.finish()?;
+        Ok(FileMetaData {
+            number,
+            file_size: props.file_size,
+            smallest: InternalKey::from_encoded(props.smallest)?,
+            largest: InternalKey::from_encoded(props.largest)?,
+        })
+    };
+    build().inspect_err(|_| {
+        let _ = fs.remove_file(&path);
+    })
+}

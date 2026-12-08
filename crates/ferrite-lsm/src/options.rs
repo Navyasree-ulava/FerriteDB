@@ -1,5 +1,7 @@
 //! Database configuration.
 
+pub use ferrite_wal::RecoveryMode;
+
 /// When a write is acknowledged relative to it reaching stable storage.
 ///
 /// Benchmarks must always report which mode they used: comparing a synced
@@ -34,10 +36,12 @@ pub struct Options {
     /// Target uncompressed SSTable data block size, in bytes.
     pub block_size: usize,
     /// Bloom filter bits per key; 0 disables filters. 10 gives about a 1%
-    /// false-positive rate.
+    /// false-positive rate. (Phase 2; currently ignored.)
     pub bloom_bits_per_key: u32,
-    /// Block cache capacity in bytes.
+    /// Block cache capacity in bytes. (Phase 2; currently ignored.)
     pub block_cache_bytes: usize,
+    /// How WAL damage is handled when recovering.
+    pub wal_recovery_mode: RecoveryMode,
 }
 
 impl Default for Options {
@@ -50,6 +54,7 @@ impl Default for Options {
             block_size: 4 * 1024,
             bloom_bits_per_key: 10,
             block_cache_bytes: 64 * 1024 * 1024,
+            wal_recovery_mode: RecoveryMode::default(),
         }
     }
 }

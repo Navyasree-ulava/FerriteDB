@@ -14,7 +14,24 @@
 //! * **Phase 4:** snapshots that pin a sequence number and keep the versions
 //!   they can see alive through compaction.
 
+pub mod batch;
+mod db;
+mod db_iter;
 pub mod filename;
+mod merge;
+mod options;
+mod scan;
+mod table_cache;
+pub mod version_edit;
+pub mod version_set;
+
+#[cfg(test)]
+mod db_tests;
+
+pub use batch::{BatchEntry, WriteBatch};
+pub use db::Db;
+pub use db_iter::DbIterator;
+pub use options::{Durability, Options, RecoveryMode};
 
 /// Number of levels in the tree (L0 through L6).
 pub const NUM_LEVELS: usize = 7;
