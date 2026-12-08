@@ -190,6 +190,7 @@ impl Outputs<'_> {
 
         let table_opts = TableOptions {
             block_size: self.opts.block_size,
+            bloom_bits_per_key: self.opts.bloom_bits_per_key,
             ..TableOptions::default()
         };
         let mut outputs = Vec::new();

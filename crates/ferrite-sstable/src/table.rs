@@ -7,8 +7,9 @@ use ferrite_core::iter::InternalIterator;
 use ferrite_core::{Error, Result, checksum};
 
 use crate::block::{Block, BlockIter};
+use crate::bloom::Filter;
 use crate::footer::{FOOTER_SIZE, Footer};
-use crate::{BLOCK_TRAILER_SIZE, BlockHandle, CompressionType};
+use crate::{BLOCK_TRAILER_SIZE, BlockHandle, CompressionType, FILTER_NAME};
 
 /// An open, immutable table.
 #[derive(Debug)]
@@ -16,12 +17,13 @@ pub struct Table {
     file: Arc<dyn RandomAccessFile>,
     file_number: u64,
     index: Arc<Block>,
+    filter: Option<Filter>,
     /// End of the data/meta region (where the footer starts).
     data_end: u64,
 }
 
 impl Table {
-    /// Opens a table: validates the footer and loads the index block.
+    /// Opens a table: validates the footer and loads the index and filter.
     pub fn open(file: Arc<dyn RandomAccessFile>, file_number: u64) -> Result<Arc<Table>> {
         let size = file.size();
         if size < FOOTER_SIZE as u64 {
@@ -34,10 +36,12 @@ impl Table {
         file.read_exact_at(&mut buf, data_end)?;
         let footer = Footer::decode(&buf)?;
         let index = read_block(file.as_ref(), file_number, data_end, footer.index)?;
+        let filter = read_filter(file.as_ref(), file_number, data_end, footer.metaindex)?;
         Ok(Arc::new(Table {
             file,
             file_number,
             index,
+            filter,
             data_end,
         }))
     }
@@ -45,6 +49,11 @@ impl Table {
     /// The file number this table was opened with.
     pub fn file_number(&self) -> u64 {
         self.file_number
+    }
+
+    /// `false` means the table certainly holds no version of `user_key`.
+    pub fn may_contain(&self, user_key: &[u8]) -> bool {
+        self.filter.as_ref().is_none_or(|f| f.may_contain(user_key))
     }
 
     /// Reads and verifies one block.
@@ -83,13 +92,46 @@ impl Table {
     }
 }
 
-/// Reads one block (contents + trailer), verifying checksum and bounds.
+/// Loads the bloom filter named by the metaindex block, if it names one.
+fn read_filter(
+    file: &dyn RandomAccessFile,
+    file_number: u64,
+    data_end: u64,
+    metaindex: BlockHandle,
+) -> Result<Option<Filter>> {
+    // Names are plain strings, not internal keys, so walk rather than seek.
+    let mut it = BlockIter::new(read_block(file, file_number, data_end, metaindex)?);
+    it.seek_to_first();
+    while it.valid() {
+        if it.key() == FILTER_NAME {
+            let handle = decode_handle(it.value(), file_number)?;
+            let contents = read_contents(file, file_number, data_end, handle)?;
+            return Filter::new(contents).map(Some);
+        }
+        it.next();
+    }
+    it.status()?;
+    Ok(None)
+}
+
+/// Reads and verifies one block.
 fn read_block(
     file: &dyn RandomAccessFile,
     file_number: u64,
     data_end: u64,
     handle: BlockHandle,
 ) -> Result<Arc<Block>> {
+    let contents = read_contents(file, file_number, data_end, handle)?;
+    Ok(Arc::new(Block::new(contents)?))
+}
+
+/// Reads a block's contents, verifying its trailer and bounds.
+fn read_contents(
+    file: &dyn RandomAccessFile,
+    file_number: u64,
+    data_end: u64,
+    handle: BlockHandle,
+) -> Result<Vec<u8>> {
     let corrupt = |what: &str| Error::corruption(format!("table {file_number}: {what}"));
     let len = usize::try_from(handle.size)
         .ok()
@@ -114,7 +156,7 @@ fn read_block(
         Err(_) => return Err(corrupt("unknown compression type")),
     }
     buf.truncate(contents_len);
-    Ok(Arc::new(Block::new(buf)?))
+    Ok(buf)
 }
 
 fn decode_handle(src: &[u8], file_number: u64) -> Result<BlockHandle> {

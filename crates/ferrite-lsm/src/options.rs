@@ -37,7 +37,7 @@ pub struct Options {
     /// Target uncompressed SSTable data block size, in bytes.
     pub block_size: usize,
     /// Bloom filter bits per key; 0 disables filters. 10 gives about a 1%
-    /// false-positive rate. (Phase 2; currently ignored.)
+    /// false-positive rate. Applies to tables written from now on.
     pub bloom_bits_per_key: u32,
     /// Block cache capacity in bytes. (Phase 2; currently ignored.)
     pub block_cache_bytes: usize,

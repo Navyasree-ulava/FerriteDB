@@ -425,6 +425,9 @@ impl Db {
                 continue;
             }
             let table = self.tables.get(f.number)?;
+            if !table.may_contain(key) {
+                continue;
+            }
             if let Some((k, v)) = table.seek_entry(target.as_bytes())? {
                 let parsed = ParsedInternalKey::parse(&k)
                     .ok_or_else(|| Error::corruption("malformed key in table"))?;
@@ -497,6 +500,7 @@ fn write_level0_table(
     let build = || -> Result<FileMetaData> {
         let table_opts = TableOptions {
             block_size: opts.block_size,
+            bloom_bits_per_key: opts.bloom_bits_per_key,
             ..TableOptions::default()
         };
         let mut builder = TableBuilder::new(fs.create(&path)?, table_opts);

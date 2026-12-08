@@ -1,12 +1,16 @@
 //! Writes an SSTable from sorted entries.
 
 use ferrite_core::fs::WritableFile;
-use ferrite_core::key::compare_internal_keys;
+use ferrite_core::key::{TRAILER_LEN, compare_internal_keys};
 use ferrite_core::{Result, checksum};
 
 use crate::block_builder::BlockBuilder;
+use crate::bloom;
 use crate::footer::Footer;
-use crate::{BlockHandle, CompressionType, DEFAULT_BLOCK_SIZE, DEFAULT_RESTART_INTERVAL};
+use crate::{
+    BlockHandle, CompressionType, DEFAULT_BLOCK_SIZE, DEFAULT_BLOOM_BITS_PER_KEY,
+    DEFAULT_RESTART_INTERVAL, FILTER_NAME,
+};
 
 /// Tuning knobs for table construction.
 #[derive(Clone, Copy, Debug)]
@@ -15,6 +19,8 @@ pub struct TableOptions {
     pub block_size: usize,
     /// Entries between restart points in data blocks.
     pub restart_interval: usize,
+    /// Bloom filter bits per user key; 0 writes no filter.
+    pub bloom_bits_per_key: u32,
 }
 
 impl Default for TableOptions {
@@ -22,6 +28,7 @@ impl Default for TableOptions {
         TableOptions {
             block_size: DEFAULT_BLOCK_SIZE,
             restart_interval: DEFAULT_RESTART_INTERVAL,
+            bloom_bits_per_key: DEFAULT_BLOOM_BITS_PER_KEY,
         }
     }
 }
@@ -50,6 +57,8 @@ pub struct TableBuilder {
     num_entries: u64,
     smallest: Vec<u8>,
     largest: Vec<u8>,
+    /// Hashes of the distinct user keys, for the bloom filter.
+    key_hashes: Vec<u64>,
 }
 
 impl TableBuilder {
@@ -64,6 +73,7 @@ impl TableBuilder {
             num_entries: 0,
             smallest: Vec::new(),
             largest: Vec::new(),
+            key_hashes: Vec::new(),
         }
     }
 
@@ -75,6 +85,14 @@ impl TableBuilder {
         );
         if self.num_entries == 0 {
             self.smallest = key.to_vec();
+        }
+        if self.opts.bloom_bits_per_key > 0 {
+            let user_key = &key[..key.len().saturating_sub(TRAILER_LEN)];
+            let hash = bloom::hash(user_key);
+            // Versions of one key are adjacent; count it once.
+            if self.key_hashes.last() != Some(&hash) {
+                self.key_hashes.push(hash);
+            }
         }
         self.largest.clear();
         self.largest.extend_from_slice(key);
@@ -133,7 +151,14 @@ impl TableBuilder {
     /// `sync_dir`).
     pub fn finish(mut self) -> Result<TableProperties> {
         self.flush_data_block()?;
-        let metaindex = BlockBuilder::new(1).finish();
+        let mut metaindex = BlockBuilder::new(1);
+        if !self.key_hashes.is_empty() {
+            let filter = bloom::build(&self.key_hashes, self.opts.bloom_bits_per_key);
+            let mut encoded = Vec::with_capacity(BlockHandle::MAX_ENCODED_LEN);
+            self.write_block(&filter)?.encode_to(&mut encoded);
+            metaindex.add(FILTER_NAME, &encoded);
+        }
+        let metaindex = metaindex.finish();
         let metaindex = self.write_block(&metaindex)?;
         let index_contents = self.index_block.finish();
         let index = self.write_block(&index_contents)?;

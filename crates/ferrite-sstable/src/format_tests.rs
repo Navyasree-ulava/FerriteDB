@@ -214,3 +214,31 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn filter_covers_every_user_key_and_is_optional() {
+    for bits in [0, 10] {
+        let fs = MemFs::new();
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let path = Path::new("/t/f.sst");
+        let opts = TableOptions {
+            bloom_bits_per_key: bits,
+            ..TableOptions::default()
+        };
+        let mut b = TableBuilder::new(fs.create(path).unwrap(), opts);
+        for i in 0..500u32 {
+            b.add(&ik(format!("k{i:04}").as_bytes(), 1), b"v").unwrap();
+        }
+        b.finish().unwrap();
+        let table = Table::open(fs.open_random_access(path).unwrap(), 1).unwrap();
+        assert!((0..500u32).all(|i| table.may_contain(format!("k{i:04}").as_bytes())));
+        let absent = (0..500u32)
+            .filter(|i| !table.may_contain(format!("x{i:04}").as_bytes()))
+            .count();
+        if bits == 0 {
+            assert_eq!(absent, 0, "without a filter nothing is ruled out");
+        } else {
+            assert!(absent > 450, "only {absent} ruled out");
+        }
+    }
+}

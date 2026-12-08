@@ -9,8 +9,8 @@
 //! | data block 0      |  entries, prefix-compressed, with restart points
 //! | ...               |
 //! | data block N      |
-//! | filter block      |  bloom filter over user keys (Phase 2; absent now)
-//! | metaindex block   |  name -> handle of meta blocks (filter, stats)
+//! | filter block      |  bloom filter over user keys (optional)
+//! | metaindex block   |  name -> handle of meta blocks (the filter)
 //! | index block       |  last key of each data block -> its BlockHandle
 //! | footer (56 bytes) |  metaindex + index handles, version, crc, magic
 //! +-------------------+
@@ -28,6 +28,7 @@ use ferrite_core::coding::{decode_varint64, put_varint64};
 
 mod block;
 mod block_builder;
+mod bloom;
 mod footer;
 mod table;
 mod table_builder;
@@ -55,6 +56,12 @@ pub const DEFAULT_BLOCK_SIZE: usize = 4 * 1024;
 
 /// Default number of entries between full-key restart points.
 pub const DEFAULT_RESTART_INTERVAL: usize = 16;
+
+/// Name of the bloom filter in the metaindex block.
+const FILTER_NAME: &[u8] = b"filter.bloom";
+
+/// Default bloom filter size; about a 1% false-positive rate.
+pub const DEFAULT_BLOOM_BITS_PER_KEY: u32 = 10;
 
 /// Compression applied to a block. Values are part of the on-disk format.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
