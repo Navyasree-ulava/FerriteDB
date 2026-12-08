@@ -1,0 +1,235 @@
+//! Reading SSTables.
+
+use std::sync::Arc;
+
+use ferrite_core::fs::RandomAccessFile;
+use ferrite_core::iter::InternalIterator;
+use ferrite_core::{Error, Result, checksum};
+
+use crate::block::{Block, BlockIter};
+use crate::footer::{FOOTER_SIZE, Footer};
+use crate::{BLOCK_TRAILER_SIZE, BlockHandle, CompressionType};
+
+/// An open, immutable table.
+#[derive(Debug)]
+pub struct Table {
+    file: Arc<dyn RandomAccessFile>,
+    file_number: u64,
+    index: Arc<Block>,
+    /// End of the data/meta region (where the footer starts).
+    data_end: u64,
+}
+
+impl Table {
+    /// Opens a table: validates the footer and loads the index block.
+    pub fn open(file: Arc<dyn RandomAccessFile>, file_number: u64) -> Result<Arc<Table>> {
+        let size = file.size();
+        if size < FOOTER_SIZE as u64 {
+            return Err(Error::corruption(format!(
+                "table {file_number} is too short"
+            )));
+        }
+        let data_end = size - FOOTER_SIZE as u64;
+        let mut buf = [0u8; FOOTER_SIZE];
+        file.read_exact_at(&mut buf, data_end)?;
+        let footer = Footer::decode(&buf)?;
+        let index = read_block(file.as_ref(), file_number, data_end, footer.index)?;
+        Ok(Arc::new(Table {
+            file,
+            file_number,
+            index,
+            data_end,
+        }))
+    }
+
+    /// The file number this table was opened with.
+    pub fn file_number(&self) -> u64 {
+        self.file_number
+    }
+
+    /// Reads and verifies one block.
+    pub fn read_block(&self, handle: BlockHandle) -> Result<Arc<Block>> {
+        read_block(self.file.as_ref(), self.file_number, self.data_end, handle)
+    }
+
+    /// Returns the first entry with internal key >= `target`, if any. The
+    /// caller decides whether its user key matches.
+    pub fn seek_entry(&self, target: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut index = BlockIter::new(Arc::clone(&self.index));
+        index.seek(target);
+        // The first block whose last key is >= target holds the answer.
+        if !index.valid() {
+            index.status()?;
+            return Ok(None);
+        }
+        let handle = decode_handle(index.value(), self.file_number)?;
+        let mut data = BlockIter::new(self.read_block(handle)?);
+        data.seek(target);
+        if data.valid() {
+            return Ok(Some((data.key().to_vec(), data.value().to_vec())));
+        }
+        data.status()?;
+        Ok(None)
+    }
+
+    /// A two-level iterator over every entry.
+    pub fn iter(self: &Arc<Self>) -> TableIter {
+        TableIter {
+            index: BlockIter::new(Arc::clone(&self.index)),
+            table: Arc::clone(self),
+            data: None,
+            err: None,
+        }
+    }
+}
+
+/// Reads one block (contents + trailer), verifying checksum and bounds.
+fn read_block(
+    file: &dyn RandomAccessFile,
+    file_number: u64,
+    data_end: u64,
+    handle: BlockHandle,
+) -> Result<Arc<Block>> {
+    let corrupt = |what: &str| Error::corruption(format!("table {file_number}: {what}"));
+    let len = usize::try_from(handle.size)
+        .ok()
+        .and_then(|n| n.checked_add(BLOCK_TRAILER_SIZE))
+        .ok_or_else(|| corrupt("block handle too large"))?;
+    let end = handle.offset.checked_add(len as u64);
+    if end.is_none_or(|e| e > data_end) {
+        return Err(corrupt("block handle out of range"));
+    }
+    let mut buf = vec![0u8; len];
+    file.read_exact_at(&mut buf, handle.offset)?;
+    let contents_len = len - BLOCK_TRAILER_SIZE;
+    let ty = buf[contents_len];
+    let stored = u32::from_le_bytes(buf[contents_len + 1..].try_into().expect("4 bytes"));
+    let actual = checksum::extend(checksum::crc32c(&buf[..contents_len]), &[ty]);
+    if checksum::unmask(stored) != actual {
+        return Err(corrupt("block checksum mismatch"));
+    }
+    match CompressionType::try_from(ty) {
+        Ok(CompressionType::None) => {}
+        Ok(CompressionType::Lz4) => return Err(corrupt("LZ4 blocks are not supported yet")),
+        Err(_) => return Err(corrupt("unknown compression type")),
+    }
+    buf.truncate(contents_len);
+    Ok(Arc::new(Block::new(buf)?))
+}
+
+fn decode_handle(src: &[u8], file_number: u64) -> Result<BlockHandle> {
+    BlockHandle::decode_from(src)
+        .map(|(h, _)| h)
+        .ok_or_else(|| Error::corruption(format!("table {file_number}: bad index entry")))
+}
+
+/// Iterates a table by walking the index block and loading data blocks.
+#[derive(Debug)]
+pub struct TableIter {
+    table: Arc<Table>,
+    index: BlockIter,
+    data: Option<BlockIter>,
+    err: Option<Error>,
+}
+
+impl TableIter {
+    /// Loads the data block the index iterator points at.
+    fn load_data_block(&mut self) {
+        self.data = None;
+        if !self.index.valid() {
+            return;
+        }
+        let block = decode_handle(self.index.value(), self.table.file_number)
+            .and_then(|h| self.table.read_block(h));
+        match block {
+            Ok(b) => self.data = Some(BlockIter::new(b)),
+            Err(e) => self.err = Some(e),
+        }
+    }
+
+    /// Moves forward past exhausted (or empty) data blocks.
+    fn skip_exhausted_blocks(&mut self) {
+        loop {
+            if self.err.is_some() {
+                self.data = None;
+                return;
+            }
+            match &self.data {
+                Some(d) if d.valid() => return,
+                Some(d) => {
+                    if let Err(e) = d.status() {
+                        self.err = Some(e);
+                        continue;
+                    }
+                }
+                None => {}
+            }
+            if !self.index.valid() {
+                if let Err(e) = self.index.status() {
+                    self.err = Some(e);
+                }
+                self.data = None;
+                return;
+            }
+            self.index.next();
+            self.load_data_block();
+            if let Some(d) = &mut self.data {
+                d.seek_to_first();
+            }
+        }
+    }
+}
+
+impl InternalIterator for TableIter {
+    fn valid(&self) -> bool {
+        self.err.is_none() && self.data.as_ref().is_some_and(|d| d.valid())
+    }
+
+    fn seek_to_first(&mut self) {
+        self.err = None;
+        self.index.seek_to_first();
+        self.load_data_block();
+        if let Some(d) = &mut self.data {
+            d.seek_to_first();
+        }
+        self.skip_exhausted_blocks();
+    }
+
+    fn seek(&mut self, target: &[u8]) {
+        self.err = None;
+        self.index.seek(target);
+        self.load_data_block();
+        if let Some(d) = &mut self.data {
+            d.seek(target);
+        }
+        self.skip_exhausted_blocks();
+    }
+
+    fn next(&mut self) {
+        if let Some(d) = &mut self.data {
+            d.next();
+        }
+        self.skip_exhausted_blocks();
+    }
+
+    fn key(&self) -> &[u8] {
+        self.data
+            .as_ref()
+            .expect("key() on an invalid iterator")
+            .key()
+    }
+
+    fn value(&self) -> &[u8] {
+        self.data
+            .as_ref()
+            .expect("value() on an invalid iterator")
+            .value()
+    }
+
+    fn status(&self) -> Result<()> {
+        if let Some(e) = &self.err {
+            return Err(e.clone());
+        }
+        self.index.status()
+    }
+}
