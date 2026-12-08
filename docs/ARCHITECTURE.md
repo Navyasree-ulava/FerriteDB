@@ -124,9 +124,12 @@ level Ln (n ≥ 1) is a sorted run of non-overlapping tables with a size target
 10× the previous level. When a level exceeds its target, a table is merged
 into the overlapping tables of the next level.
 
-Write amplification is tracked per level (bytes compacted out / bytes
-compacted in) and reported by the benchmark harness, because cutting it is
-one of the target wins (see [ROADMAP](ROADMAP.md#target-workloads)).
+Only the newest version of each key survives a merge, and a tombstone is
+dropped once no deeper level can hold what it hides. Files replaced by a
+compaction stay on disk until no reader holds a version that lists them.
+
+`Db::stats` reports bytes written and compacted per level, because cutting
+write amplification is one of the target wins (see [ROADMAP](ROADMAP.md#target-workloads)).
 
 Planned options: tiered/universal compaction for write-heavy loads, and
 **key-value separation** (WiscKey) in Phase 5, where large values live in an

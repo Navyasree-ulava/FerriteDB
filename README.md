@@ -4,9 +4,23 @@ An embedded key-value storage engine written from scratch in Rust: an
 LSM-tree with its own write-ahead log, memtable, SSTable format, compaction
 and MVCC. No existing database engine is used internally.
 
-> **Status: Phase 0 (scaffold).** The crate layout, benchmark harness and
-> documentation exist; the storage engine is not implemented yet. See
-> [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: Phase 2 of [the roadmap](docs/ROADMAP.md).** Reads, writes, range
+> scans, crash recovery, leveled compaction, bloom filters and a block cache
+> work and are tested. Writes are serialized, flushes and compactions run
+> inside the writing call, and there is no MVCC API yet. Not ready for
+> production use.
+
+```rust
+use ferritedb::{Db, Options};
+
+let db = Db::open("path/to/db", Options::default())?;
+db.put(b"key", b"value")?;
+assert_eq!(db.get(b"key")?.as_deref(), Some(&b"value"[..]));
+for entry in db.scan(b"a"..b"z")? {
+    let (key, value) = entry?;
+}
+db.delete(b"key")?;
+```
 
 ## Layout
 

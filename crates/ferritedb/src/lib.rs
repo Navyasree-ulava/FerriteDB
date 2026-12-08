@@ -15,8 +15,8 @@
 //! # }
 //! ```
 //!
-//! Status: Phase 1 (single writer, no compaction, bloom filters or block
-//! cache yet). See `docs/ROADMAP.md`.
+//! Status: Phase 2 (writes are serialized, flushes and compactions run
+//! inside the writing call, no snapshot API yet). See `docs/ROADMAP.md`.
 
 pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};

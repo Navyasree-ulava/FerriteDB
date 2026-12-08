@@ -62,7 +62,7 @@ pub fn available() -> Vec<EngineInfo> {
     }];
     v.push(EngineInfo {
         name: "ferritedb",
-        description: "FerriteDB: LSM, no compaction or bloom filters yet",
+        description: "FerriteDB: LSM, leveled compaction, bloom filters, block cache",
     });
     #[cfg(feature = "fjall")]
     v.push(EngineInfo {

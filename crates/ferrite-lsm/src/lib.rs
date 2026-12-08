@@ -1,6 +1,6 @@
 //! The LSM-tree: ties the WAL, memtables and SSTables into a database.
 //!
-//! # Responsibilities (planned, by phase)
+//! # Responsibilities, by phase (1 and 2 are done)
 //!
 //! * **Phase 1:** directory layout ([`filename`]), MANIFEST (a log of
 //!   `VersionEdit`s describing which SSTables exist at which level), the
