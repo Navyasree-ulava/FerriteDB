@@ -5,6 +5,11 @@
 //! allowed `level_size_multiplier` times the bytes of the one above. A level
 //! over its limit has one file (all files, for L0) merged with the files it
 //! overlaps in the next level.
+//!
+//! Merging keeps only the newest version of each key. That is safe because a
+//! reader keeps the version it started with, and so the old files, and reads
+//! at a sequence number no older than anything in them. A tombstone is also
+//! dropped once no deeper level could hold something it hides.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +17,7 @@ use std::sync::Arc;
 use ferrite_core::fs::FileSystem;
 use ferrite_core::iter::InternalIterator;
 use ferrite_core::key::ParsedInternalKey;
-use ferrite_core::{Error, InternalKey, Result};
+use ferrite_core::{Error, InternalKey, Result, ValueKind};
 use ferrite_sstable::{TableBuilder, TableOptions};
 
 use crate::NUM_LEVELS;
@@ -35,6 +40,8 @@ pub(crate) struct Compaction {
     pub(crate) inputs: Vec<Arc<FileMetaData>>,
     /// Files at `level + 1` whose ranges overlap `inputs`.
     pub(crate) next_inputs: Vec<Arc<FileMetaData>>,
+    /// Files below `level + 1`, which hold older data than the inputs.
+    deeper: Vec<Arc<FileMetaData>>,
 }
 
 /// Byte limit of a level below L0.
@@ -89,10 +96,16 @@ pub(crate) fn pick(
         .filter(|f| f.largest.user_key() >= smallest && f.smallest.user_key() <= largest)
         .cloned()
         .collect();
+    let deeper = version.files[(level + 2).min(NUM_LEVELS)..]
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
     Some(Compaction {
         level,
         inputs,
         next_inputs,
+        deeper,
     })
 }
 
@@ -100,6 +113,14 @@ impl Compaction {
     /// A single file with nothing to merge with can just change level.
     pub(crate) fn is_trivial_move(&self) -> bool {
         self.inputs.len() == 1 && self.next_inputs.is_empty()
+    }
+
+    /// Whether no level below the output may hold `user_key`.
+    fn is_bottom_for(&self, user_key: &[u8]) -> bool {
+        !self
+            .deeper
+            .iter()
+            .any(|f| f.smallest.user_key() <= user_key && user_key <= f.largest.user_key())
     }
 
     /// The edit that replaces the inputs with `outputs`.
@@ -173,16 +194,26 @@ impl Outputs<'_> {
         };
         let mut outputs = Vec::new();
         let mut open: Option<(u64, TableBuilder)> = None;
-        let mut last_user_key: Vec<u8> = Vec::new();
+        // The user key whose newest version has been dealt with.
+        let mut last_user_key: Option<Vec<u8>> = None;
         while input.valid() {
-            let user_key = ParsedInternalKey::parse(input.key())
-                .ok_or_else(|| Error::corruption("malformed key during compaction"))?
-                .user_key;
-            // Files in a level must not share a user key, so only split
-            // between different keys.
-            let full = open.as_ref().is_some_and(|(_, b)| {
-                b.estimated_size() >= self.opts.target_file_size && last_user_key != user_key
-            });
+            let parsed = ParsedInternalKey::parse(input.key())
+                .ok_or_else(|| Error::corruption("malformed key during compaction"))?;
+            // Versions of a key arrive newest first; the rest are obsolete.
+            if last_user_key.as_deref() == Some(parsed.user_key) {
+                input.next();
+                continue;
+            }
+            last_user_key = Some(parsed.user_key.to_vec());
+            if parsed.kind == ValueKind::Delete && c.is_bottom_for(parsed.user_key) {
+                input.next();
+                continue;
+            }
+            // Each entry written is a new user key, so any point is a safe
+            // place to split: files in a level never share a key.
+            let full = open
+                .as_ref()
+                .is_some_and(|(_, b)| b.estimated_size() >= self.opts.target_file_size);
             if full {
                 let (number, builder) = open.take().expect("checked above");
                 outputs.push(finish(number, builder)?);
@@ -193,8 +224,6 @@ impl Outputs<'_> {
                 created.push(number);
                 open = Some((number, TableBuilder::new(file, table_opts)));
             }
-            last_user_key.clear();
-            last_user_key.extend_from_slice(user_key);
             let (_, builder) = open.as_mut().expect("opened above");
             builder.add(input.key(), input.value())?;
             input.next();
@@ -286,6 +315,18 @@ mod tests {
             pointers[c.level] = c.pointer();
         }
         assert_eq!(seen, [1, 2, 1], "wraps around");
+    }
+
+    #[test]
+    fn tombstones_survive_only_over_deeper_data() {
+        let mut v = Version::default();
+        v.files[0] = vec![file(1, 10, "a", "z"), file(2, 10, "a", "z")];
+        v.files[3] = vec![file(3, 10, "d", "f")];
+        let c = pick(&v, &opts(), &Default::default()).unwrap();
+        assert!(!c.is_bottom_for(b"d"));
+        assert!(!c.is_bottom_for(b"f"));
+        assert!(c.is_bottom_for(b"c"));
+        assert!(c.is_bottom_for(b"g"));
     }
 
     #[test]

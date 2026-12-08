@@ -4,14 +4,14 @@
 //!
 //! * Writes (and flushes and compactions, which run inline when the memtable
 //!   fills) are serialized by the `write` mutex.
-//! * Reads never take that mutex. They load the visible sequence number,
-//!   then clone the current [`ReadView`] (memtable, immutable memtable,
-//!   version) from a briefly held `RwLock`.
+//! * Reads never take that mutex. They clone the current [`ReadView`]
+//!   (memtable, immutable memtable, version) and load the visible sequence
+//!   number together, under a briefly held `RwLock`.
 //!
-//! Loading the sequence number *before* the view is what keeps reads
-//! consistent: every entry at or below that sequence number was already in a
-//! memtable of the view being published at that time, and a flush swaps the
-//! view atomically (it never drops data from it).
+//! Holding the lock for both is what keeps reads consistent. The view cannot
+//! be swapped meanwhile, so everything at or below the sequence number is in
+//! it; and the number is no older than any data in the view's tables, so a
+//! compaction cannot have discarded the version the reader needs.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -195,10 +195,10 @@ impl Db {
     }
 
     pub(crate) fn read_view(&self) -> (SeqNo, Arc<ReadView>) {
-        // Order matters; see the module docs.
+        // Both under the lock; see the module docs.
+        let current = self.view.read().unwrap_or_else(|e| e.into_inner());
         let seq = SeqNo::new(self.visible_seq.load(Ordering::Acquire)).expect("valid seqno");
-        let view = Arc::clone(&self.view.read().unwrap_or_else(|e| e.into_inner()));
-        (seq, view)
+        (seq, Arc::clone(&current))
     }
 
     fn publish_view(&self, view: ReadView) {

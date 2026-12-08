@@ -400,3 +400,90 @@ fn compaction_works_on_the_real_file_system() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn table_bytes(fs: &MemFs) -> u64 {
+    let dir = Path::new(DIR);
+    fs.list_dir(dir)
+        .unwrap()
+        .iter()
+        .filter(|n| n.ends_with(".sst"))
+        .map(|n| fs.file_size(&dir.join(n)).unwrap())
+        .sum()
+}
+
+#[test]
+fn overwrites_and_deletes_are_reclaimed() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, tiny_levels());
+    for round in 0..20u32 {
+        for i in 0..300u32 {
+            db.put(format!("k{i:04}"), [round as u8; 40]).unwrap();
+        }
+    }
+    db.flush().unwrap();
+    // 20 rounds wrote about 360 KiB; the live data is about 18 KiB.
+    assert!(table_bytes(&fs) < 100 * 1024, "{}", table_bytes(&fs));
+}
+
+/// Space is reclaimed when a tombstone reaches the data it hides. Here both
+/// are in the two L0 files being merged and nothing lies deeper.
+#[test]
+fn merging_a_tombstone_with_its_data_removes_both() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(
+        &fs,
+        Options {
+            level0_file_compaction_trigger: 2,
+            ..Options::default()
+        },
+    );
+    for i in 0..300u32 {
+        db.put(format!("k{i:04}"), [7u8; 40]).unwrap();
+    }
+    db.flush().unwrap();
+    assert_eq!(db.num_table_files(), 1);
+    for i in 0..300u32 {
+        db.delete(format!("k{i:04}")).unwrap();
+    }
+    db.flush().unwrap();
+    assert_eq!(db.num_table_files(), 0);
+    assert_eq!(table_bytes(&fs), 0);
+    assert_eq!(db.get("k0000").unwrap(), None);
+    assert!(scan_all(&db).is_empty());
+}
+
+/// Reads of keys that always exist must never miss, however writes, flushes
+/// and compactions interleave with them.
+#[test]
+fn reads_never_miss_while_compaction_discards_old_versions() {
+    let fs = Arc::new(MemFs::new());
+    let db = Arc::new(open(
+        &fs,
+        Options {
+            write_buffer_size: 256,
+            durability: Durability::Buffered,
+            ..tiny_levels()
+        },
+    ));
+    for k in 0..4u32 {
+        db.put(format!("k{k}"), "v").unwrap();
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for k in 0..4u32 {
+                        let got = db.get(format!("k{k}")).unwrap();
+                        assert!(got.is_some(), "k{k} vanished");
+                    }
+                    assert_eq!(scan_all(&db).len(), 4);
+                }
+            });
+        }
+        for i in 0..20_000u32 {
+            db.put(format!("k{}", i % 4), "v").unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
