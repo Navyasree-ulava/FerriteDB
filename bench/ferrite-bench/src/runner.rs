@@ -94,7 +94,11 @@ pub fn run(cfg: &RunConfig) -> BenchResult<Report> {
         None
     };
 
-    let ops = if cfg.workload == Workload::Fillseq { cfg.num_keys } else { cfg.ops };
+    let ops = if cfg.workload == Workload::Fillseq {
+        cfg.num_keys
+    } else {
+        cfg.ops
+    };
     let mut generator = OpGenerator::new(cfg.workload, cfg.num_keys, cfg.scan_len, cfg.seed);
     let mut rec = Recorders::default();
     let (mut reads_found, mut reads_total, mut user_bytes) = (0u64, 0u64, 0u64);
@@ -161,8 +165,12 @@ pub fn run(cfg: &RunConfig) -> BenchResult<Report> {
     let peak_rss_bytes = metrics::peak_rss_bytes();
 
     let mut latency = BTreeMap::new();
-    let recorders =
-        [("read", &rec.read), ("write", &rec.write), ("scan", &rec.scan), ("rmw", &rec.rmw)];
+    let recorders = [
+        ("read", &rec.read),
+        ("write", &rec.write),
+        ("scan", &rec.scan),
+        ("rmw", &rec.rmw),
+    ];
     for (name, r) in recorders {
         if let Some(s) = r.summary() {
             latency.insert(name, s);
@@ -187,7 +195,11 @@ pub fn run(cfg: &RunConfig) -> BenchResult<Report> {
         seed: cfg.seed,
         load_secs,
         elapsed_secs: elapsed,
-        throughput_ops_per_sec: if elapsed > 0.0 { ops as f64 / elapsed } else { 0.0 },
+        throughput_ops_per_sec: if elapsed > 0.0 {
+            ops as f64 / elapsed
+        } else {
+            0.0
+        },
         final_flush_secs,
         latency,
         reads_found,

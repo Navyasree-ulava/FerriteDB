@@ -49,7 +49,11 @@ impl KvEngine for RocksDbEngine {
 
     fn scan(&self, start: &[u8], limit: usize) -> BenchResult<usize> {
         let mut n = 0;
-        for entry in self.db.iterator(IteratorMode::From(start, Direction::Forward)).take(limit) {
+        for entry in self
+            .db
+            .iterator(IteratorMode::From(start, Direction::Forward))
+            .take(limit)
+        {
             let (k, v) = entry?;
             std::hint::black_box((&k[..], &v[..]));
             n += 1;
@@ -62,7 +66,7 @@ impl KvEngine for RocksDbEngine {
         no_sync.set_sync(false);
         loop {
             let mut batch = WriteBatch::default();
-            for (k, v) in items.by_ref().take(LOAD_BATCH) {
+            for (k, v) in (&mut *items).take(LOAD_BATCH) {
                 batch.put(k, v);
             }
             if batch.is_empty() {

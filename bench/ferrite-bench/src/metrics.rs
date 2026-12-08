@@ -29,7 +29,8 @@ impl LatencyRecorder {
     /// Records one sample.
     #[inline]
     pub fn record(&mut self, nanos: u64) {
-        self.hist.saturating_record(nanos.clamp(1, MAX_TRACKABLE_NS));
+        self.hist
+            .saturating_record(nanos.clamp(1, MAX_TRACKABLE_NS));
     }
 
     /// Summary statistics, or `None` if nothing was recorded.
@@ -124,7 +125,10 @@ mod platform {
 
     pub(super) fn io_write_bytes() -> Option<IoWriteCounter> {
         let bytes = field("/proc/self/io", "write_bytes:")?;
-        Some(IoWriteCounter { bytes, source: "linux-proc-io-write_bytes" })
+        Some(IoWriteCounter {
+            bytes,
+            source: "linux-proc-io-write_bytes",
+        })
     }
 }
 

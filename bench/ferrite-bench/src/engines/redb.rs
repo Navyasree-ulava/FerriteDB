@@ -15,7 +15,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use super::KvEngine;
 use crate::{BenchResult, Durability};
 
-const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bench");
+const TABLE: TableDefinition<'static, &[u8], &[u8]> = TableDefinition::new("bench");
 
 type BenchTable<'txn> = redb::Table<'txn, &'static [u8], &'static [u8]>;
 const LOAD_BATCH: usize = 10_000;
@@ -76,7 +76,7 @@ impl KvEngine for RedbEngine {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(TABLE)?;
         let mut n = 0;
-        for entry in table.range::<&[u8]>(start..)?.take(limit) {
+        for entry in table.range(start..)?.take(limit) {
             let (k, v) = entry?;
             std::hint::black_box((k.value(), v.value()));
             n += 1;
@@ -86,7 +86,7 @@ impl KvEngine for RedbEngine {
 
     fn bulk_load(&self, items: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>) -> BenchResult<()> {
         loop {
-            let chunk: Vec<_> = items.by_ref().take(LOAD_BATCH).collect();
+            let chunk: Vec<_> = (&mut *items).take(LOAD_BATCH).collect();
             if chunk.is_empty() {
                 break;
             }

@@ -94,12 +94,22 @@ impl Zipfian {
     pub fn new(n: u64, theta: f64) -> Self {
         assert!(n >= 2, "Zipfian needs at least two items");
         assert!(theta > 0.0 && theta < 1.0, "theta must be in (0, 1)");
-        let zeta = |count: u64| (1..=count).map(|i| 1.0 / (i as f64).powf(theta)).sum::<f64>();
+        let zeta = |count: u64| {
+            (1..=count)
+                .map(|i| 1.0 / (i as f64).powf(theta))
+                .sum::<f64>()
+        };
         let zeta_n = zeta(n);
         let zeta_2 = zeta(2);
         let alpha = 1.0 / (1.0 - theta);
         let eta = (1.0 - (2.0 / n as f64).powf(1.0 - theta)) / (1.0 - zeta_2 / zeta_n);
-        Zipfian { n, theta, alpha, zeta_n, eta }
+        Zipfian {
+            n,
+            theta,
+            alpha,
+            zeta_n,
+            eta,
+        }
     }
 
     /// Draws a rank in `[0, n)`.
@@ -159,13 +169,19 @@ impl OpGenerator {
     /// Zipfian key id among the preloaded keys, scrambled so the hot keys
     /// are spread across the key space instead of clustered at id 0.
     fn zipf_key(&mut self) -> u64 {
-        let zipf = self.zipf.as_ref().expect("zipf configured for YCSB workloads");
+        let zipf = self
+            .zipf
+            .as_ref()
+            .expect("zipf configured for YCSB workloads");
         fnv1a64(zipf.next(&mut self.rng)) % self.num_keys
     }
 
     /// YCSB "latest" distribution: Zipfian over recency, newest most popular.
     fn latest_key(&mut self) -> u64 {
-        let zipf = self.zipf.as_ref().expect("zipf configured for YCSB workloads");
+        let zipf = self
+            .zipf
+            .as_ref()
+            .expect("zipf configured for YCSB workloads");
         let back = zipf.next(&mut self.rng);
         (self.next_insert - 1).saturating_sub(back)
     }
@@ -191,7 +207,10 @@ impl OpGenerator {
             }
             Workload::Fillrandom | Workload::Overwrite => Op::Write(self.uniform_key()),
             Workload::Readrandom => Op::Read(self.uniform_key()),
-            Workload::Scan => Op::Scan { start: self.uniform_key(), len: self.scan_len },
+            Workload::Scan => Op::Scan {
+                start: self.uniform_key(),
+                len: self.scan_len,
+            },
             Workload::YcsbA if roll < 50 => Op::Read(self.zipf_key()),
             Workload::YcsbA => Op::Write(self.zipf_key()),
             Workload::YcsbB if roll < 95 => Op::Read(self.zipf_key()),

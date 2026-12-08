@@ -18,7 +18,10 @@ pub(super) struct SledEngine {
 impl SledEngine {
     pub(super) fn open(dir: &Path, durability: Durability) -> BenchResult<Self> {
         let db = sled::Config::new().path(dir.join("sled")).open()?;
-        Ok(SledEngine { db, sync: durability == Durability::Sync })
+        Ok(SledEngine {
+            db,
+            sync: durability == Durability::Sync,
+        })
     }
 
     fn maybe_sync(&self) -> BenchResult<()> {

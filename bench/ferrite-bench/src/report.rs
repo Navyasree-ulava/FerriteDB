@@ -105,7 +105,11 @@ impl EnvInfo {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
-            build_profile: if cfg!(debug_assertions) { "debug" } else { "release" },
+            build_profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
             git_sha: git(&["rev-parse", "HEAD"]),
             git_dirty: git(&["status", "--porcelain"]).map(|s| !s.is_empty()),
             timestamp_unix: std::time::SystemTime::now()
@@ -174,7 +178,11 @@ impl Report {
             );
         }
         if self.reads_total > 0 {
-            let _ = writeln!(s, "  reads found   {}/{}", self.reads_found, self.reads_total);
+            let _ = writeln!(
+                s,
+                "  reads found   {}/{}",
+                self.reads_found, self.reads_total
+            );
         }
         let _ = writeln!(s, "  disk          {}", human_bytes(self.disk_bytes));
         if let Some(rss) = self.peak_rss_bytes {

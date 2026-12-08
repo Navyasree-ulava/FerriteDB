@@ -17,7 +17,6 @@ redb = ["dep:redb"]
 sled = ["dep:sled"]
 
 [dependencies]
-ferrite-core.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +31,7 @@ rocksdb = { version = "0.25", optional = true, default-features = false, feature
 
 [dev-dependencies]
 criterion.workspace = true
+ferrite-core.workspace = true
 
 [[bench]]
 name = "micro"

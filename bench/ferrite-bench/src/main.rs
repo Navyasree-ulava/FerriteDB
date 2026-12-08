@@ -90,7 +90,10 @@ fn main() -> BenchResult<()> {
     print!("{}", report.to_text());
 
     if let Some(path) = cli.json_out {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
         writeln!(f, "{}", serde_json::to_string(&report)?)?;
         eprintln!("appended JSON report to {}", path.display());
     }

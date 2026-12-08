@@ -56,11 +56,20 @@ pub fn available() -> Vec<EngineInfo> {
         description: "in-memory BTreeMap behind a RwLock; validates the harness, not an engine",
     }];
     #[cfg(feature = "redb")]
-    v.push(EngineInfo { name: "redb", description: "redb 5: copy-on-write B+tree, pure Rust" });
+    v.push(EngineInfo {
+        name: "redb",
+        description: "redb 5: copy-on-write B+tree, pure Rust",
+    });
     #[cfg(feature = "sled")]
-    v.push(EngineInfo { name: "sled", description: "sled 0.34: lock-free B-link tree, pure Rust" });
+    v.push(EngineInfo {
+        name: "sled",
+        description: "sled 0.34: lock-free B-link tree, pure Rust",
+    });
     #[cfg(feature = "rocksdb")]
-    v.push(EngineInfo { name: "rocksdb", description: "RocksDB via rust-rocksdb 0.25: LSM, C++" });
+    v.push(EngineInfo {
+        name: "rocksdb",
+        description: "RocksDB via rust-rocksdb 0.25: LSM, C++",
+    });
     v
 }
 
