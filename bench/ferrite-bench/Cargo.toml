@@ -9,12 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["redb", "sled"]
+default = ["redb", "sled", "fjall", "lmdb"]
 # RocksDB builds a large C++ library and needs a C++ toolchain plus libclang,
 # so it is opt-in: `cargo run -p ferrite-bench --release --features rocksdb`.
 rocksdb = ["dep:rocksdb"]
 redb = ["dep:redb"]
 sled = ["dep:sled"]
+fjall = ["dep:fjall"]
+# LMDB is C code, so this needs a C compiler.
+lmdb = ["dep:heed"]
 
 [dependencies]
 clap.workspace = true
@@ -22,11 +25,14 @@ serde.workspace = true
 serde_json.workspace = true
 hdrhistogram.workspace = true
 tempfile.workspace = true
+ferritedb.workspace = true
 
 # Comparison engines. Only this crate depends on them.
 redb = { version = "5", optional = true }
 # sled 0.34 is the latest stable release (1.0 is still alpha).
 sled = { version = "0.34", optional = true }
+fjall = { version = "3.1", optional = true }
+heed = { version = "0.23", optional = true, default-features = false }
 rocksdb = { version = "0.25", optional = true, default-features = false, features = ["lz4", "bindgen-runtime"] }
 
 [dev-dependencies]

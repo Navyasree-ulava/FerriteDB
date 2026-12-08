@@ -10,6 +10,11 @@ use std::path::Path;
 use crate::{BenchResult, Durability};
 
 mod btreemap;
+mod ferritedb;
+#[cfg(feature = "fjall")]
+mod fjall;
+#[cfg(feature = "lmdb")]
+mod lmdb;
 #[cfg(feature = "redb")]
 mod redb;
 #[cfg(feature = "rocksdb")]
@@ -55,6 +60,20 @@ pub fn available() -> Vec<EngineInfo> {
         name: "btreemap",
         description: "in-memory BTreeMap behind a RwLock; validates the harness, not an engine",
     }];
+    v.push(EngineInfo {
+        name: "ferritedb",
+        description: "FerriteDB: LSM, no compaction or bloom filters yet",
+    });
+    #[cfg(feature = "fjall")]
+    v.push(EngineInfo {
+        name: "fjall",
+        description: "fjall 3: LSM, pure Rust",
+    });
+    #[cfg(feature = "lmdb")]
+    v.push(EngineInfo {
+        name: "lmdb",
+        description: "LMDB via heed 0.23: copy-on-write B+tree, C",
+    });
     #[cfg(feature = "redb")]
     v.push(EngineInfo {
         name: "redb",
@@ -79,6 +98,11 @@ pub fn open(name: &str, dir: &Path, durability: Durability) -> BenchResult<Box<d
     let _ = (dir, durability);
     match name {
         "btreemap" => Ok(Box::new(btreemap::BTreeMapEngine::default())),
+        "ferritedb" => Ok(Box::new(ferritedb::FerriteEngine::open(dir, durability)?)),
+        #[cfg(feature = "fjall")]
+        "fjall" => Ok(Box::new(fjall::FjallEngine::open(dir, durability)?)),
+        #[cfg(feature = "lmdb")]
+        "lmdb" => Ok(Box::new(lmdb::LmdbEngine::open(dir, durability)?)),
         #[cfg(feature = "redb")]
         "redb" => Ok(Box::new(redb::RedbEngine::open(dir, durability)?)),
         #[cfg(feature = "sled")]

@@ -66,10 +66,14 @@ The most common way engine comparisons mislead is comparing a synced engine
 with an unsynced one. Every report records the mode, and each adapter maps it
 as closely as the engine allows:
 
-| Harness mode | redb | sled | RocksDB | FerriteDB |
-|---|---|---|---|---|
-| `sync` | `Durability::Immediate` per commit | `flush()` after each write | `WriteOptions::set_sync(true)` | `Durability::Sync` |
-| `buffered` | `Durability::None` | background flush (500 ms) | `set_sync(false)` | `Durability::Buffered` |
+| Harness mode | `sync` | `buffered` |
+|---|---|---|
+| FerriteDB | `Durability::Sync` | `Durability::Buffered` |
+| redb | `Durability::Immediate` per commit | `Durability::None` |
+| sled | `flush()` after each write | background flush (500 ms) |
+| fjall | `persist(SyncData)` after each write | default (OS buffers) |
+| LMDB | default (sync every commit) | `MDB_NOSYNC` (power loss can corrupt) |
+| RocksDB | `WriteOptions::set_sync(true)` | `set_sync(false)` |
 
 Each `put` is one acknowledged write (one transaction in redb). Batched-write
 workloads, where engines amortize commits, are a separate benchmark and must
