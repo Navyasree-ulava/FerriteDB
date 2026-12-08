@@ -1,6 +1,6 @@
 //! In-memory write buffer.
 //!
-//! # Design (planned for Phase 1, made concurrent in Phase 3)
+//! # Design
 //!
 //! The memtable is an insert-only skiplist keyed by encoded internal keys
 //! (`ferrite_core::key`). Deletes are inserts of tombstones and updates are
@@ -13,13 +13,25 @@
 //!   while the memtable lives, readers need no epochs or hazard pointers:
 //!   the `Arc` holding the memtable keeps every node alive.
 //! * **Concurrency.** Readers traverse with `Acquire` loads and never block.
-//!   Inserts link nodes level by level with compare-and-swap, so several
-//!   writers can insert at once (the write path decides whether to use that).
+//!   In Phase 1 inserts are serialized by a mutex inside the skiplist; Phase 3
+//!   switches to compare-and-swap linking so several writers can insert at
+//!   once.
 //! * **Size accounting.** The arena reports bytes used; the engine freezes
 //!   the memtable and schedules a flush when it crosses `write_buffer_size`.
 //!
-//! This crate will contain the only non-trivial `unsafe` in the engine. It is
-//! tested under Miri and with `loom` model checking in CI.
+//! This crate contains the only non-trivial `unsafe` in the engine, confined
+//! to `arena.rs` and `skiplist.rs`. It is tested under Miri in CI; `loom`
+//! model checking arrives with lock-free inserts in Phase 3.
+
+mod arena;
+mod memtable;
+mod skiplist;
+
+pub use memtable::{Lookup, MemTable, MemTableIter};
+pub use skiplist::{Cursor, Position, SkipList};
+
+#[cfg(test)]
+mod tests;
 
 /// Default memtable capacity before it is frozen and flushed (64 MiB).
 pub const DEFAULT_WRITE_BUFFER_SIZE: usize = 64 * 1024 * 1024;
