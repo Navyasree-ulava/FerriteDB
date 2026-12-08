@@ -29,6 +29,7 @@ use crate::batch::{BatchEntry, WriteBatch};
 use crate::compaction::{self, CompactPointers, Compaction, Outputs};
 use crate::filename::{FileKind, LOCK};
 use crate::options::{Durability, Options};
+use crate::stats::{Counters, Stats, add};
 use crate::table_cache::TableCache;
 use crate::version_edit::{FileMetaData, VersionEdit};
 use crate::version_set::{Version, VersionSet};
@@ -63,6 +64,7 @@ pub struct Db {
     view: RwLock<Arc<ReadView>>,
     visible_seq: AtomicU64,
     pub(crate) tables: Arc<TableCache>,
+    counters: Counters,
     _lock: FileLock,
 }
 
@@ -158,12 +160,12 @@ impl Db {
             last_sequence: Some(last_seq),
             ..VersionEdit::default()
         };
+        let counters = Counters::default();
         if !mem.is_empty() {
             let number = versions.new_file_number();
-            edit.new_files.push((
-                0,
-                write_level0_table(fs.as_ref(), &dir, &opts, &mem, number)?,
-            ));
+            let meta = write_level0_table(fs.as_ref(), &dir, &opts, &mem, number)?;
+            add(&counters.levels[0].bytes_written, meta.file_size);
+            edit.new_files.push((0, meta));
         }
         let wal_number = versions.new_file_number();
         let wal = LogWriter::new(fs.create(&dir.join(FileKind::Wal(wal_number).file_name()))?);
@@ -192,6 +194,7 @@ impl Db {
             dir,
             opts,
             tables,
+            counters,
             _lock: lock,
         };
         db.delete_obsolete_files()?;
@@ -251,6 +254,7 @@ impl Db {
         batch.set_sequence(first);
 
         if durability != Durability::None {
+            let before = w.wal.bytes_written();
             let logged = w
                 .wal
                 .add_record(batch.encoded())
@@ -262,8 +266,18 @@ impl Db {
                 w.bg_error = Some(e.clone());
                 return Err(e);
             }
+            let appended = w.wal.bytes_written() - before;
+            add(&self.counters.wal_bytes_written, appended);
         }
         apply_to_memtable(&w.mem, &batch)?;
+        let user_bytes: usize = batch
+            .iter()
+            .map(|entry| match entry {
+                BatchEntry::Put { key, value } => key.len() + value.len(),
+                BatchEntry::Delete { key } => key.len(),
+            })
+            .sum();
+        add(&self.counters.user_bytes_written, user_bytes as u64);
         w.last_seq = last;
         self.visible_seq.store(last.get(), Ordering::Release);
 
@@ -312,6 +326,7 @@ impl Db {
         let table_number = w.versions.new_file_number();
         let meta = write_level0_table(self.fs.as_ref(), &self.dir, &self.opts, &imm, table_number)?;
         self.fs.sync_dir(&self.dir)?;
+        add(&self.counters.levels[0].bytes_written, meta.file_size);
 
         // 3. Commit: the table is live and older WALs are obsolete.
         let edit = VersionEdit {
@@ -347,7 +362,9 @@ impl Db {
     }
 
     fn compact(&self, w: &mut WriteState, c: Compaction) -> Result<()> {
+        let into = &self.counters.levels[c.level + 1];
         let outputs = if c.is_trivial_move() {
+            add(&into.trivial_moves, 1);
             vec![(*c.inputs[0]).clone()]
         } else {
             let versions = &mut w.versions;
@@ -360,6 +377,14 @@ impl Db {
             .merge(&c, &self.tables)?;
             // The new names must be durable before the MANIFEST uses them.
             self.fs.sync_dir(&self.dir)?;
+            for (level, files) in [(c.level, &c.inputs), (c.level + 1, &c.next_inputs)] {
+                let bytes = files.iter().map(|f| f.file_size).sum();
+                add(&self.counters.levels[level].bytes_compacted, bytes);
+            }
+            add(
+                &into.bytes_written,
+                outputs.iter().map(|f| f.file_size).sum(),
+            );
             outputs
         };
         w.versions.log_and_apply(c.edit(outputs))?;
@@ -408,6 +433,7 @@ impl Db {
     pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
         let key = key.as_ref();
         let (seq, view) = self.read_view();
+        add(&self.counters.gets, 1);
         for mem in std::iter::once(&view.mem).chain(view.imm.as_ref()) {
             match mem.get(key, seq) {
                 Lookup::Found(v) => return Ok(Some(v)),
@@ -420,18 +446,22 @@ impl Db {
         // most one file that can hold the key, and holds older data than the
         // levels above it.
         let version = &view.version;
-        let level0 = version.files[0].iter().rev();
-        let deeper = version.files[1..]
-            .iter()
-            .filter_map(|level| level.get(level.partition_point(|f| f.largest.user_key() < key)));
-        for f in level0.chain(deeper) {
+        let level0 = version.files[0].iter().rev().map(|f| (0, f));
+        let deeper = version.files.iter().enumerate().skip(1);
+        let deeper = deeper.filter_map(|(n, level)| {
+            let file = level.get(level.partition_point(|f| f.largest.user_key() < key))?;
+            Some((n, file))
+        });
+        for (level, f) in level0.chain(deeper) {
             if key < f.smallest.user_key() || key > f.largest.user_key() {
                 continue;
             }
             let table = self.tables.get(f.number)?;
             if !table.may_contain(key) {
+                add(&self.counters.levels[level].filter_skips, 1);
                 continue;
             }
+            add(&self.counters.levels[level].tables_searched, 1);
             if let Some((k, v)) = table.seek_entry(target.as_bytes())? {
                 let parsed = ParsedInternalKey::parse(&k)
                     .ok_or_else(|| Error::corruption("malformed key in table"))?;
@@ -444,6 +474,11 @@ impl Db {
             }
         }
         Ok(None)
+    }
+
+    /// Sizes and activity per level since the database was opened.
+    pub fn stats(&self) -> Stats {
+        self.counters.snapshot(&self.read_view().1.version)
     }
 
     /// Block cache lookups that hit and that missed (diagnostics and tests).

@@ -577,3 +577,68 @@ fn repeated_reads_hit_the_block_cache_and_compaction_stays_out_of_it() {
         assert_eq!(hits >= 10, block_cache_bytes > 0, "{hits}");
     }
 }
+
+fn file_bytes(fs: &MemFs, suffix: &str) -> u64 {
+    let dir = Path::new(DIR);
+    fs.list_dir(dir)
+        .unwrap()
+        .iter()
+        .filter(|n| n.ends_with(suffix))
+        .map(|n| fs.file_size(&dir.join(n)).unwrap())
+        .sum()
+}
+
+#[test]
+fn stats_match_the_bytes_on_disk() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(
+        &fs,
+        Options {
+            level0_file_compaction_trigger: 3,
+            ..Options::default()
+        },
+    );
+    assert_eq!(db.stats().write_amplification(), None);
+    assert_eq!(db.stats().space_amplification(), None);
+
+    let write_round = |round: u8| {
+        for i in 0..200u32 {
+            db.put(format!("k{i:04}"), [round; 30]).unwrap();
+        }
+    };
+    write_round(0);
+    let s = db.stats();
+    assert_eq!(s.user_bytes_written, 200 * (5 + 30));
+    assert_eq!(s.wal_bytes_written, file_bytes(&fs, ".log"));
+
+    db.flush().unwrap();
+    write_round(1);
+    db.flush().unwrap();
+    let before = db.stats();
+    assert_eq!(before.levels[0].files, 2);
+    assert_eq!(before.levels[0].bytes, file_bytes(&fs, ".sst"));
+    assert_eq!(before.levels[0].bytes_written, file_bytes(&fs, ".sst"));
+
+    // The third flush reaches the trigger and merges all of L0 into L1.
+    write_round(2);
+    db.flush().unwrap();
+    let s = db.stats();
+    assert_eq!(s.levels[0].files, 0);
+    assert_eq!(s.levels[0].bytes_compacted, s.levels[0].bytes_written);
+    assert_eq!(s.levels[1].bytes, file_bytes(&fs, ".sst"));
+    assert_eq!(s.levels[1].bytes_written, s.levels[1].bytes);
+    assert_eq!(s.space_amplification(), Some(1.0));
+    let written = s.wal_bytes_written + s.levels[0].bytes_written + s.levels[1].bytes_written;
+    assert_eq!(
+        s.write_amplification(),
+        Some(written as f64 / s.user_bytes_written as f64)
+    );
+
+    assert!(db.get("k0007").unwrap().is_some());
+    assert!(db.get("k0007x").unwrap().is_none());
+    let s = db.stats();
+    assert_eq!(s.gets, 2);
+    assert_eq!(s.levels[1].tables_searched, 1);
+    assert_eq!(s.levels[1].filter_skips, 1);
+    assert_eq!(s.read_amplification(), Some(0.5));
+}

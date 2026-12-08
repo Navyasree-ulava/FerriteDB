@@ -23,6 +23,7 @@ mod level_iter;
 mod merge;
 mod options;
 mod scan;
+mod stats;
 mod table_cache;
 pub mod version_edit;
 pub mod version_set;
@@ -34,6 +35,7 @@ pub use batch::{BatchEntry, WriteBatch};
 pub use db::Db;
 pub use db_iter::DbIterator;
 pub use options::{Durability, Options, RecoveryMode};
+pub use stats::{LevelStats, Stats};
 
 /// Number of levels in the tree (L0 through L6).
 pub const NUM_LEVELS: usize = 7;

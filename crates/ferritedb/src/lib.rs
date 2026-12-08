@@ -20,4 +20,6 @@
 
 pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};
-pub use ferrite_lsm::{BatchEntry, Db, Durability, Options, RecoveryMode, WriteBatch};
+pub use ferrite_lsm::{
+    BatchEntry, Db, Durability, LevelStats, Options, RecoveryMode, Stats, WriteBatch,
+};
