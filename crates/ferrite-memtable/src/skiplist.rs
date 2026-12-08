@@ -257,12 +257,12 @@ impl SkipList {
         let mut prev = [self.head; MAX_HEIGHT];
         // SAFETY: `node` is initialized; nobody else can see it yet.
         let key = unsafe { node::key(node) };
-        let found = self.find_greater_or_equal(key, Some(&mut prev));
+        let _found = self.find_greater_or_equal(key, Some(&mut prev));
         #[cfg(debug_assertions)]
         {
             // SAFETY: non-null links point to published nodes.
-            let dup = !found.is_null()
-                && compare_internal_keys(unsafe { node::key(found) }, key) == Ordering::Equal;
+            let dup = !_found.is_null()
+                && compare_internal_keys(unsafe { node::key(_found) }, key) == Ordering::Equal;
             debug_assert!(!dup, "duplicate internal key");
         }
 
