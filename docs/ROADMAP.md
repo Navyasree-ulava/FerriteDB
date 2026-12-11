@@ -49,7 +49,11 @@ that meets the publishing rules is still owed.
 - FerriteDB adapter in the harness, plus fjall and heed/LMDB adapters
 - **Benchmark:** first baseline for all workloads (expected to be slow)
 
-## Phase 2: compaction and read path (current)
+## Phase 2: compaction and read path ✅
+
+Done, [compared with Phase 1](../bench-results/2026-12-11-windows-nvme.md) on
+Windows. Uniform point reads over data much larger than the block cache did not
+improve, which is still to be profiled.
 
 - Leveled compaction with per-level size targets; tombstone GC
 - Merging iterators across memtables and levels
