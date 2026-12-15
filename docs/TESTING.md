@@ -36,6 +36,10 @@ cargo test --workspace                 # everything
 cargo test --workspace --release       # optimizer-dependent bugs
 cargo test -p ferrite-core fs::        # one module
 cargo +nightly miri test -p ferrite-core -p ferrite-memtable
+
+# loom model checking (separate target dir keeps the normal build cache valid)
+RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
+  cargo test -p ferrite-memtable --release --lib loom
 ```
 
 Long-running randomized tests (crash loops, big proptest case counts) run

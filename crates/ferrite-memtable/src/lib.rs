@@ -20,12 +20,13 @@
 //!   the memtable and schedules a flush when it crosses `write_buffer_size`.
 //!
 //! This crate contains the only non-trivial `unsafe` in the engine, confined
-//! to `arena.rs` and `skiplist.rs`. It is tested under Miri in CI; `loom`
-//! model checking arrives with lock-free inserts in Phase 3.
+//! to `arena.rs` and `skiplist.rs`. It is tested under Miri in CI and model
+//! checked with `loom` (`RUSTFLAGS="--cfg loom"`, see `docs/TESTING.md`).
 
 mod arena;
 mod memtable;
 mod skiplist;
+mod sync;
 
 pub use memtable::{Lookup, MemTable, MemTableIter};
 pub use skiplist::{Cursor, Position, SkipList};
@@ -33,9 +34,17 @@ pub use skiplist::{Cursor, Position, SkipList};
 #[cfg(test)]
 mod tests;
 
+#[cfg(loom)]
+mod loom_tests;
+
 /// Default memtable capacity before it is frozen and flushed (64 MiB).
 pub const DEFAULT_WRITE_BUFFER_SIZE: usize = 64 * 1024 * 1024;
 
 /// Maximum skiplist height. With branching factor 4, 12 levels index about
 /// 4^12 = 16M entries before towers saturate.
+#[cfg(not(loom))]
 pub const MAX_HEIGHT: usize = 12;
+
+/// Under loom a small height keeps the state space tractable.
+#[cfg(loom)]
+pub const MAX_HEIGHT: usize = 4;

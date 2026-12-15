@@ -22,19 +22,26 @@
 use std::cmp::Ordering;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering as AtomicOrdering};
 
 use ferrite_core::key::compare_internal_keys;
 
 use crate::MAX_HEIGHT;
 use crate::arena::Arena;
+use crate::sync::{AtomicPtr, AtomicUsize, Mutex, Ordering as AtomicOrdering};
 
 #[repr(C)]
 struct NodeHead {
     key_len: u32,
     value_len: u32,
     height: u64,
+    /// Model-checking marker (loom builds only). loom cannot see plain arena
+    /// bytes, so the initializing write and every read of the node's
+    /// header, key or value are recorded here. If a reader can reach a node
+    /// without a happens-before edge from its initialization (a missing
+    /// Release/Acquire pair at publication), loom reports a causality
+    /// violation.
+    #[cfg(loom)]
+    init: loom::cell::UnsafeCell<()>,
 }
 
 const HEAD_SIZE: usize = size_of::<NodeHead>();
@@ -50,9 +57,21 @@ type Link = *mut NodeHead;
 mod node {
     use super::*;
 
+    /// Records a read of the node's initialized contents for loom.
+    #[cfg(loom)]
+    unsafe fn check_init(node: Link) {
+        // SAFETY: caller guarantees a live node; `init` is written once in
+        // `alloc_node` and only read afterwards.
+        unsafe { (*node).init.with(|_| ()) }
+    }
+
     pub(super) unsafe fn height(node: Link) -> usize {
         // SAFETY: caller guarantees a live, initialized node.
-        unsafe { (*node).height as usize }
+        unsafe {
+            #[cfg(loom)]
+            check_init(node);
+            (*node).height as usize
+        }
     }
 
     pub(super) unsafe fn tower<'a>(node: Link, level: usize) -> &'a AtomicPtr<NodeHead> {
@@ -72,6 +91,8 @@ mod node {
         // SAFETY: caller guarantees a live node; key bytes were written before
         // publication and are never modified afterwards.
         unsafe {
+            #[cfg(loom)]
+            check_init(node);
             let off = HEAD_SIZE + height(node) * LINK_SIZE;
             std::slice::from_raw_parts(node.cast::<u8>().add(off), (*node).key_len as usize)
         }
@@ -80,6 +101,8 @@ mod node {
     pub(super) unsafe fn value<'a>(node: Link) -> &'a [u8] {
         // SAFETY: as for `key`.
         unsafe {
+            #[cfg(loom)]
+            check_init(node);
             let off = HEAD_SIZE + height(node) * LINK_SIZE + (*node).key_len as usize;
             std::slice::from_raw_parts(node.cast::<u8>().add(off), (*node).value_len as usize)
         }
@@ -182,7 +205,12 @@ impl SkipList {
                 key_len: key_len32,
                 value_len: value_len32,
                 height: height as u64,
+                #[cfg(loom)]
+                init: loom::cell::UnsafeCell::new(()),
             });
+            // Record the initializing write for loom (no-op otherwise).
+            #[cfg(loom)]
+            (*node).init.with_mut(|_| ());
             let tower = node
                 .cast::<u8>()
                 .add(HEAD_SIZE)
@@ -248,8 +276,33 @@ impl SkipList {
     /// Inserts `key_prefix ‖ key_suffix` → `value`. Keys must be unique
     /// (internal keys are, through their sequence numbers).
     pub fn insert(&self, key_prefix: &[u8], key_suffix: &[u8], value: &[u8]) {
+        self.insert_impl(key_prefix, key_suffix, value, None, AtomicOrdering::Release);
+    }
+
+    /// Insert with a chosen tower height and publication ordering, so loom
+    /// tests can control the shape of the list and run a negative control.
+    #[cfg(loom)]
+    pub(crate) fn insert_for_loom(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        height: usize,
+        publish: AtomicOrdering,
+    ) {
+        self.insert_impl(key, &[], value, Some(height), publish);
+    }
+
+    fn insert_impl(
+        &self,
+        key_prefix: &[u8],
+        key_suffix: &[u8],
+        value: &[u8],
+        height: Option<usize>,
+        publish: AtomicOrdering,
+    ) {
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let height = Self::random_height(&mut w.rng);
+        let random = Self::random_height(&mut w.rng);
+        let height = height.unwrap_or(random).clamp(1, MAX_HEIGHT);
         let node = Self::alloc_node(&mut w.arena, height, key_prefix, key_suffix, value);
         self.memory
             .store(w.arena.used_bytes(), AtomicOrdering::Relaxed);
@@ -280,7 +333,7 @@ impl SkipList {
             unsafe {
                 let succ = node::tower(*p, level).load(AtomicOrdering::Relaxed);
                 node::tower(node, level).store(succ, AtomicOrdering::Relaxed);
-                node::tower(*p, level).store(node, AtomicOrdering::Release);
+                node::tower(*p, level).store(node, publish);
             }
         }
         self.len.fetch_add(1, AtomicOrdering::Relaxed);

@@ -71,6 +71,18 @@ jobs:
           # StdFs tests touch the real file system.
           MIRIFLAGS: -Zmiri-disable-isolation
 
+  # Exhaustive thread-interleaving check of the skiplist (see docs/TESTING.md).
+  loom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p ferrite-memtable --release --lib loom
+        env:
+          RUSTFLAGS: --cfg loom
+          LOOM_MAX_PREEMPTIONS: 3
+
   docs:
     runs-on: ubuntu-latest
     steps:
