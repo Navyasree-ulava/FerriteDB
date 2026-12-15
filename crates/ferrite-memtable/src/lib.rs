@@ -13,9 +13,10 @@
 //!   while the memtable lives, readers need no epochs or hazard pointers:
 //!   the `Arc` holding the memtable keeps every node alive.
 //! * **Concurrency.** Readers traverse with `Acquire` loads and never block.
-//!   In Phase 1 inserts are serialized by a mutex inside the skiplist; Phase 3
-//!   switches to compare-and-swap linking so several writers can insert at
-//!   once.
+//!   Several writers can insert at once: a mutex guards only the arena's
+//!   pointer bump, and nodes are linked bottom-up with one compare-and-swap
+//!   per level. Keys must be unique, which internal keys guarantee through
+//!   their sequence numbers.
 //! * **Size accounting.** The arena reports bytes used; the engine freezes
 //!   the memtable and schedules a flush when it crosses `write_buffer_size`.
 //!

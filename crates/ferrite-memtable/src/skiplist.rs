@@ -2,13 +2,23 @@
 //!
 //! # Concurrency contract
 //!
-//! * Inserts are serialized by an internal mutex (Phase 1: one writer at a
-//!   time). Lock-free multi-writer inserts are a Phase 3 change.
+//! * Any number of threads may insert at once. The arena's mutex is held
+//!   only for the pointer bump that allocates a node; the node is then
+//!   initialized privately and linked bottom-up with one compare-and-swap
+//!   per level (see `insert_impl`). A failed CAS means another writer
+//!   linked a node into the same gap: the splice for that level is
+//!   recomputed from the old predecessor, which is safe because nodes are
+//!   never removed.
+//! * Keys must be unique. Internal keys are, through their sequence numbers;
+//!   two inserts of the same key would race for the same position.
 //! * Readers never lock. A node's header, key and value bytes are written
-//!   completely before the node is linked in with `Release` stores, and
-//!   readers follow links with `Acquire` loads, so a reader that can reach a
-//!   node sees it fully initialized. Nodes are never modified (except their
-//!   forward links) or removed until the whole skiplist is dropped.
+//!   completely before the node is linked in with `Release` CASes, and
+//!   readers and writers follow links with `Acquire` loads, so any thread
+//!   that can reach a node sees it fully initialized. Nodes are never
+//!   modified (except their forward links) or removed until the whole
+//!   skiplist is dropped.
+//! * Linking bottom-up means a node reachable at level `l` is linked at every
+//!   level below, so a search can always descend from it.
 //!
 //! # Node layout (8-byte aligned, inside the arena)
 //!
@@ -22,12 +32,13 @@
 use std::cmp::Ordering;
 use std::mem::size_of;
 use std::ptr;
+use std::ptr::NonNull;
 
 use ferrite_core::key::compare_internal_keys;
 
 use crate::MAX_HEIGHT;
 use crate::arena::Arena;
-use crate::sync::{AtomicPtr, AtomicUsize, Mutex, Ordering as AtomicOrdering};
+use crate::sync::{AtomicPtr, AtomicU64, AtomicUsize, Mutex, Ordering as AtomicOrdering};
 
 #[repr(C)]
 struct NodeHead {
@@ -114,24 +125,89 @@ mod node {
     }
 }
 
-struct Writer {
-    arena: Arena,
-    rng: u64,
+/// Bytes needed for a node with the given tower height and payload.
+fn node_size(height: usize, key_len: usize, value_len: usize) -> usize {
+    HEAD_SIZE + height * LINK_SIZE + key_len + value_len
+}
+
+/// Writes a node (header, null tower, key `key_prefix ‖ key_suffix`, value)
+/// into `mem` and returns it.
+///
+/// # Safety
+/// `mem` must point to `node_size(height, key_len, value_len)` writable,
+/// 8-aligned bytes from the skiplist's arena that no other thread can see.
+unsafe fn init_node(
+    mem: NonNull<u8>,
+    height: usize,
+    key_prefix: &[u8],
+    key_suffix: &[u8],
+    value: &[u8],
+) -> Link {
+    let key_len = key_prefix.len() + key_suffix.len();
+    let key_len32 = u32::try_from(key_len).expect("key longer than 4 GiB");
+    let value_len32 = u32::try_from(value.len()).expect("value longer than 4 GiB");
+    let node = mem.cast::<NodeHead>().as_ptr();
+    // SAFETY: the caller guarantees `node` points to enough fresh, 8-aligned,
+    // writable bytes that no other thread can see yet.
+    unsafe {
+        node.write(NodeHead {
+            key_len: key_len32,
+            value_len: value_len32,
+            height: height as u64,
+            #[cfg(loom)]
+            init: loom::cell::UnsafeCell::new(()),
+        });
+        // Record the initializing write for loom (no-op otherwise).
+        #[cfg(loom)]
+        (*node).init.with_mut(|_| ());
+        let tower = node
+            .cast::<u8>()
+            .add(HEAD_SIZE)
+            .cast::<AtomicPtr<NodeHead>>();
+        for level in 0..height {
+            tower.add(level).write(AtomicPtr::new(ptr::null_mut()));
+        }
+        let key_ptr = node.cast::<u8>().add(HEAD_SIZE + height * LINK_SIZE);
+        ptr::copy_nonoverlapping(key_prefix.as_ptr(), key_ptr, key_prefix.len());
+        ptr::copy_nonoverlapping(
+            key_suffix.as_ptr(),
+            key_ptr.add(key_prefix.len()),
+            key_suffix.len(),
+        );
+        ptr::copy_nonoverlapping(value.as_ptr(), key_ptr.add(key_len), value.len());
+    }
+    node
+}
+
+/// Debug check that `next` (the successor found for `key` at level 0) does
+/// not hold the same key.
+#[inline]
+fn debug_assert_unique(next: Link, key: &[u8]) {
+    if cfg!(debug_assertions) && !next.is_null() {
+        // SAFETY: non-null links point to published nodes.
+        let same = compare_internal_keys(unsafe { node::key(next) }, key) == Ordering::Equal;
+        debug_assert!(!same, "duplicate internal key");
+    }
 }
 
 /// Skiplist keyed by encoded internal keys (see `ferrite_core::key`).
 pub struct SkipList {
     head: Link,
     max_height: AtomicUsize,
-    writer: Mutex<Writer>,
+    /// Node memory. Locked only for the pointer bump in [`Arena::alloc`];
+    /// nodes are initialized and linked outside the lock.
+    arena: Mutex<Arena>,
+    /// Counter feeding [`SkipList::random_height`].
+    rng: AtomicU64,
     len: AtomicUsize,
     memory: AtomicUsize,
 }
 
-// SAFETY: nodes live in the arena owned by `writer` and are only freed when
-// the SkipList drops. Shared access follows the contract in the module docs:
-// node contents are immutable once published and links are atomics, so
-// sharing references across threads is sound.
+// SAFETY: nodes live in the arena owned by the skiplist and are only freed
+// when the SkipList drops. Shared access follows the contract in the module
+// docs: node contents are immutable once published, links are atomics, and
+// the arena's bookkeeping is behind a mutex, so sharing references across
+// threads is sound.
 unsafe impl Send for SkipList {}
 // SAFETY: see above.
 unsafe impl Sync for SkipList {}
@@ -155,15 +231,16 @@ impl SkipList {
     /// Creates an empty skiplist.
     pub fn new() -> Self {
         let mut arena = Arena::new();
-        let head = Self::alloc_node(&mut arena, MAX_HEIGHT, &[], &[], &[]);
+        let mem = arena.alloc(node_size(MAX_HEIGHT, 0, 0));
+        // SAFETY: the arena just handed out a fresh block of the right size
+        // and nothing else can see it.
+        let head = unsafe { init_node(mem, MAX_HEIGHT, &[], &[], &[]) };
         let memory = AtomicUsize::new(arena.used_bytes());
         SkipList {
             head,
             max_height: AtomicUsize::new(1),
-            writer: Mutex::new(Writer {
-                arena,
-                rng: 0x2545_f491_4f6c_dd1d,
-            }),
+            arena: Mutex::new(arena),
+            rng: AtomicU64::new(0),
             len: AtomicUsize::new(0),
             memory,
         }
@@ -185,102 +262,94 @@ impl SkipList {
     }
 
     /// Allocates and initializes an unlinked node whose key is
-    /// `key_prefix ‖ key_suffix`.
+    /// `key_prefix ‖ key_suffix`. The arena lock covers only the allocation.
     fn alloc_node(
-        arena: &mut Arena,
+        &self,
         height: usize,
         key_prefix: &[u8],
         key_suffix: &[u8],
         value: &[u8],
     ) -> Link {
-        let key_len = key_prefix.len() + key_suffix.len();
-        let key_len32 = u32::try_from(key_len).expect("key longer than 4 GiB");
-        let value_len32 = u32::try_from(value.len()).expect("value longer than 4 GiB");
-        let size = HEAD_SIZE + height * LINK_SIZE + key_len + value.len();
-        let node = arena.alloc(size).cast::<NodeHead>().as_ptr();
-        // SAFETY: `node` points to `size` fresh, 8-aligned, writable bytes
-        // that no other thread can see yet.
-        unsafe {
-            node.write(NodeHead {
-                key_len: key_len32,
-                value_len: value_len32,
-                height: height as u64,
-                #[cfg(loom)]
-                init: loom::cell::UnsafeCell::new(()),
-            });
-            // Record the initializing write for loom (no-op otherwise).
-            #[cfg(loom)]
-            (*node).init.with_mut(|_| ());
-            let tower = node
-                .cast::<u8>()
-                .add(HEAD_SIZE)
-                .cast::<AtomicPtr<NodeHead>>();
-            for level in 0..height {
-                tower.add(level).write(AtomicPtr::new(ptr::null_mut()));
-            }
-            let key_ptr = node.cast::<u8>().add(HEAD_SIZE + height * LINK_SIZE);
-            ptr::copy_nonoverlapping(key_prefix.as_ptr(), key_ptr, key_prefix.len());
-            ptr::copy_nonoverlapping(
-                key_suffix.as_ptr(),
-                key_ptr.add(key_prefix.len()),
-                key_suffix.len(),
-            );
-            ptr::copy_nonoverlapping(value.as_ptr(), key_ptr.add(key_len), value.len());
-        }
-        node
+        let size = node_size(height, key_prefix.len() + key_suffix.len(), value.len());
+        let (mem, used) = {
+            let mut arena = self.arena.lock().unwrap_or_else(|e| e.into_inner());
+            let mem = arena.alloc(size);
+            (mem, arena.used_bytes())
+        };
+        // `used` grows with every allocation; concurrent writers may report
+        // out of order, so keep the largest.
+        self.memory.fetch_max(used, AtomicOrdering::Relaxed);
+        // SAFETY: the arena handed out `size` fresh bytes, disjoint from every
+        // other allocation, and the node is unreachable until linked.
+        unsafe { init_node(mem, height, key_prefix, key_suffix, value) }
     }
 
-    fn random_height(rng: &mut u64) -> usize {
-        // xorshift64*, branching factor 4.
+    /// A random tower height with branching factor 4. splitmix64 over a
+    /// shared counter: every call takes a distinct counter value without a
+    /// lock, and the mix spreads it over 64 bits, two of which decide each
+    /// extra level.
+    fn random_height(&self) -> usize {
+        const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut z = self
+            .rng
+            .fetch_add(GAMMA, AtomicOrdering::Relaxed)
+            .wrapping_add(GAMMA);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
         let mut height = 1;
-        loop {
-            *rng ^= *rng >> 12;
-            *rng ^= *rng << 25;
-            *rng ^= *rng >> 27;
-            let r = rng.wrapping_mul(0x2545_f491_4f6c_dd1d);
-            if height < MAX_HEIGHT && r.is_multiple_of(4) {
-                height += 1;
-            } else {
-                return height;
-            }
+        while height < MAX_HEIGHT && z & 3 == 0 {
+            height += 1;
+            z >>= 2;
         }
+        height
     }
 
-    /// Returns the first node with key >= `key`, filling `prev[level]` with
-    /// the last node before it at each level when `prev` is given.
-    fn find_greater_or_equal(&self, key: &[u8], mut prev: Option<&mut [Link; MAX_HEIGHT]>) -> Link {
-        let mut x = self.head;
-        let mut level = self.max_height.load(AtomicOrdering::Relaxed) - 1;
+    /// Walks right from `before` at `level` and returns `(prev, next)` with
+    /// `key(prev) < key <= key(next)`; a null `next` is the end of the list.
+    ///
+    /// `before` must be the head, or a node with key < `key` that is linked
+    /// at `level` (so its height is greater than `level`).
+    fn find_splice_for_level(&self, key: &[u8], level: usize, mut before: Link) -> (Link, Link) {
         loop {
-            // SAFETY: `x` is the head or a node reached through links, so it
-            // is live; `level < max_height <= height(x)` holds for the head
-            // and for every node we advance to at this level.
-            let next = unsafe { node::next(x, level) };
+            // SAFETY: `before` is the head (height MAX_HEIGHT) or a published
+            // node linked at `level`, which therefore has height > level.
+            let after = unsafe { node::next(before, level) };
             // SAFETY: non-null links point to published nodes.
-            let advance = !next.is_null()
-                && compare_internal_keys(unsafe { node::key(next) }, key) == Ordering::Less;
-            if advance {
-                x = next;
-            } else {
-                if let Some(p) = prev.as_deref_mut() {
-                    p[level] = x;
-                }
-                if level == 0 {
-                    return next;
-                }
-                level -= 1;
+            let advance = !after.is_null()
+                && compare_internal_keys(unsafe { node::key(after) }, key) == Ordering::Less;
+            if !advance {
+                return (before, after);
             }
+            // `after` was reached through a level-`level` link.
+            before = after;
         }
     }
 
-    /// Inserts `key_prefix ‖ key_suffix` → `value`. Keys must be unique
-    /// (internal keys are, through their sequence numbers).
+    /// Returns the first node with key >= `key`, or null.
+    fn find_greater_or_equal(&self, key: &[u8]) -> Link {
+        // A stale height only costs speed: every node is linked at level 0
+        // before any higher level, and levels the head has not been linked
+        // at yet hold null.
+        let top = self.max_height.load(AtomicOrdering::Relaxed);
+        let mut before = self.head;
+        let mut after = ptr::null_mut();
+        for level in (0..top).rev() {
+            (before, after) = self.find_splice_for_level(key, level, before);
+        }
+        after
+    }
+
+    /// Inserts `key_prefix ‖ key_suffix` → `value`. Safe to call from several
+    /// threads at once. Keys must be unique (internal keys are, through
+    /// their sequence numbers); inserting a key twice is a logic error that
+    /// debug builds catch with an assertion.
     pub fn insert(&self, key_prefix: &[u8], key_suffix: &[u8], value: &[u8]) {
         self.insert_impl(key_prefix, key_suffix, value, None, AtomicOrdering::Release);
     }
 
-    /// Insert with a chosen tower height and publication ordering, so loom
-    /// tests can control the shape of the list and run a negative control.
+    /// Insert with a chosen tower height and link ordering, so loom tests
+    /// can control the shape of the list and run a negative control.
     #[cfg(loom)]
     pub(crate) fn insert_for_loom(
         &self,
@@ -292,6 +361,19 @@ impl SkipList {
         self.insert_impl(key, &[], value, Some(height), publish);
     }
 
+    /// Lock-free linking (the arena lock is held only inside `alloc_node`).
+    ///
+    /// 1. Allocate and fully initialize the node.
+    /// 2. Raise `max_height` with `fetch_max` and find the splice
+    ///    (`prev[l] < key <= next[l]`) at every level from the top down.
+    /// 3. Link bottom-up. At each level store `node.next[l] = next[l]`, then
+    ///    CAS `prev[l].next[l]` from `next[l]` to `node`. If the CAS fails
+    ///    another writer linked a node between `prev[l]` and `next[l]`;
+    ///    recompute that level's splice starting from `prev[l]` (still
+    ///    before `key`, and never unlinked) and retry.
+    ///
+    /// Linking bottom-up keeps the invariant readers and writers rely on: a
+    /// node reachable at level `l` is already linked at every level below.
     fn insert_impl(
         &self,
         key_prefix: &[u8],
@@ -300,43 +382,71 @@ impl SkipList {
         height: Option<usize>,
         publish: AtomicOrdering,
     ) {
-        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let random = Self::random_height(&mut w.rng);
-        let height = height.unwrap_or(random).clamp(1, MAX_HEIGHT);
-        let node = Self::alloc_node(&mut w.arena, height, key_prefix, key_suffix, value);
-        self.memory
-            .store(w.arena.used_bytes(), AtomicOrdering::Relaxed);
-
-        let mut prev = [self.head; MAX_HEIGHT];
+        let height = height
+            .unwrap_or_else(|| self.random_height())
+            .clamp(1, MAX_HEIGHT);
+        let node = self.alloc_node(height, key_prefix, key_suffix, value);
         // SAFETY: `node` is initialized; nobody else can see it yet.
         let key = unsafe { node::key(node) };
-        let _found = self.find_greater_or_equal(key, Some(&mut prev));
-        #[cfg(debug_assertions)]
-        {
-            // SAFETY: non-null links point to published nodes.
-            let dup = !_found.is_null()
-                && compare_internal_keys(unsafe { node::key(_found) }, key) == Ordering::Equal;
-            debug_assert!(!dup, "duplicate internal key");
-        }
 
-        let max = self.max_height.load(AtomicOrdering::Relaxed);
-        if height > max {
-            // `prev` already holds the head for the new levels. Readers that
-            // see the larger height early just find null links from the head.
-            self.max_height.store(height, AtomicOrdering::Relaxed);
+        // Readers that see the larger height before the node is linked find
+        // null links from the head at the new levels, which is harmless.
+        let top = self
+            .max_height
+            .fetch_max(height, AtomicOrdering::Relaxed)
+            .max(height);
+        let mut prev = [self.head; MAX_HEIGHT];
+        let mut next = [ptr::null_mut(); MAX_HEIGHT];
+        let mut before = self.head;
+        for level in (0..top).rev() {
+            (prev[level], next[level]) = self.find_splice_for_level(key, level, before);
+            before = prev[level];
         }
-        for (level, p) in prev.iter().enumerate().take(height) {
-            // SAFETY: `p` is the head or a published node with height > level;
-            // `node` has height `height` > level. The Release store publishes
-            // the node's fully initialized contents to readers. Holding the
-            // writer lock means no concurrent insert changes these links.
-            unsafe {
-                let succ = node::tower(*p, level).load(AtomicOrdering::Relaxed);
-                node::tower(node, level).store(succ, AtomicOrdering::Relaxed);
-                node::tower(*p, level).store(node, publish);
+        debug_assert_unique(next[0], key);
+
+        for level in 0..height {
+            loop {
+                // SAFETY: `node` has height > level and is not yet reachable
+                // at this level, so this thread alone writes its slot; the
+                // CAS below publishes the store. `prev[level]` is the head or
+                // a published node linked at `level`.
+                let linked = unsafe {
+                    node::tower(node, level).store(next[level], AtomicOrdering::Relaxed);
+                    node::tower(prev[level], level).compare_exchange(
+                        next[level],
+                        node,
+                        publish,
+                        // The observed value is discarded: the splice is
+                        // recomputed with Acquire loads.
+                        AtomicOrdering::Relaxed,
+                    )
+                };
+                if linked.is_ok() {
+                    break;
+                }
+                (prev[level], next[level]) = self.find_splice_for_level(key, level, prev[level]);
+                if level == 0 {
+                    debug_assert_unique(next[0], key);
+                }
             }
         }
         self.len.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// The keys linked at `level`, in list order (tests only).
+    #[cfg(any(test, loom))]
+    pub(crate) fn keys_at_level(&self, level: usize) -> Vec<Vec<u8>> {
+        let mut keys = Vec::new();
+        // SAFETY: the head has height MAX_HEIGHT > level; every node reached
+        // through a level-`level` link is published and has height > level.
+        unsafe {
+            let mut x = node::next(self.head, level);
+            while !x.is_null() {
+                keys.push(node::key(x).to_vec());
+                x = node::next(x, level);
+            }
+        }
+        keys
     }
 
     /// A cursor positioned nowhere; see [`Cursor`].
@@ -355,7 +465,7 @@ impl SkipList {
 
     /// Position of the first entry with key >= `target`.
     pub fn seek(&self, target: &[u8]) -> Position {
-        Position(self.find_greater_or_equal(target, None))
+        Position(self.find_greater_or_equal(target))
     }
 
     /// Position after `pos`.
