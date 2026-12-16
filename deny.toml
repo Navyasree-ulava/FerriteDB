@@ -25,6 +25,8 @@ allow = [
     "BSL-1.0",
     "CC0-1.0",
 ]
+# Permissive, and only reached through fjall, a comparison engine in bench/.
+exceptions = [{ allow = ["0BSD"], crate = "varint-rs" }]
 
 [bans]
 multiple-versions = "warn"
