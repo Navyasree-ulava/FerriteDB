@@ -55,6 +55,21 @@ impl MemTable {
         }
     }
 
+    /// Returns the sequence number and kind of the newest version of
+    /// `user_key`, whatever its sequence number, or `None` if the memtable
+    /// holds no version of it.
+    pub fn latest(&self, user_key: &[u8]) -> Option<(SeqNo, ValueKind)> {
+        let mut target = Vec::with_capacity(user_key.len() + TRAILER_LEN);
+        encode_internal_key(&mut target, user_key, SeqNo::MAX, ValueKind::SEEK);
+        let mut cursor = self.list.cursor();
+        cursor.seek(&target);
+        if !cursor.valid() {
+            return None;
+        }
+        let p = ParsedInternalKey::parse(cursor.key())?;
+        (p.user_key == user_key).then_some((p.seqno, p.kind))
+    }
+
     /// Number of entries (every version counts).
     pub fn len(&self) -> usize {
         self.list.len()

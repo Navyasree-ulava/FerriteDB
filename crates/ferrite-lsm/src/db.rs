@@ -1266,7 +1266,53 @@ impl DbInner {
         }
         Ok(None)
     }
+
+    /// The sequence number of the newest version of `key` in `sv`, a
+    /// tombstone included, or `None` if `sv` holds no version of it. Unlike
+    /// [`DbInner::get_at`] this is not bounded by the visible sequence number.
+    ///
+    /// `None` does not prove the key was never written: compaction drops a
+    /// tombstone once no snapshot needs it.
+    // No caller outside tests until transaction conflict detection uses it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn newest_seq(&self, sv: &SuperVersion, key: &[u8]) -> Result<Option<SeqNo>> {
+        for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
+            if let Some((seq, _)) = mem.latest(key) {
+                return Ok(Some(seq));
+            }
+        }
+        let target = InternalKey::for_lookup(key, SeqNo::MAX);
+        // Same order as `get_at`: every source is newer than the ones after
+        // it, so the first that holds the key holds its newest version.
+        let version = &sv.version;
+        let level0 = version.files[0].iter().rev();
+        let deeper =
+            version.files.iter().skip(1).filter_map(|level| {
+                level.get(level.partition_point(|f| f.largest.user_key() < key))
+            });
+        for f in level0.chain(deeper) {
+            if key < f.smallest.user_key() || key > f.largest.user_key() {
+                continue;
+            }
+            let table = self.tables.get(f.number)?;
+            if !table.may_contain(key) {
+                continue;
+            }
+            if let Some((k, _)) = table.seek_entry(target.as_bytes())? {
+                let parsed = ParsedInternalKey::parse(&k)
+                    .ok_or_else(|| Error::corruption("malformed key in table"))?;
+                if parsed.user_key == key {
+                    return Ok(Some(parsed.seqno));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
+
+#[cfg(test)]
+#[path = "newest_seq_tests.rs"]
+mod newest_seq_tests;
 
 /// How long a write group sleeps while L0 is at the slowdown trigger.
 const SLOWDOWN_DELAY: Duration = Duration::from_millis(1);

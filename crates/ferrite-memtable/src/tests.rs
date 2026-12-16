@@ -317,3 +317,23 @@ proptest! {
         check_against_model(&list, &ops);
     }
 }
+
+#[test]
+fn latest_finds_the_newest_version_of_exactly_that_key() {
+    use ferrite_core::{SeqNo, ValueKind};
+
+    let seq = |n| SeqNo::new(n).unwrap();
+    let mem = crate::MemTable::new();
+    assert_eq!(mem.latest(b"a"), None);
+    mem.add(seq(9), ValueKind::Put, b"ab", b"longer");
+    assert_eq!(mem.latest(b"a"), None, "a prefix of a stored key");
+    assert_eq!(mem.latest(b"abc"), None, "a stored key is a prefix of it");
+    mem.add(seq(3), ValueKind::Put, b"a", b"old");
+    mem.add(seq(5), ValueKind::Put, b"a", b"new");
+    assert_eq!(mem.latest(b"a"), Some((seq(5), ValueKind::Put)));
+    mem.add(seq(7), ValueKind::Delete, b"a", b"");
+    assert_eq!(mem.latest(b"a"), Some((seq(7), ValueKind::Delete)));
+    assert_eq!(mem.latest(b"ab"), Some((seq(9), ValueKind::Put)));
+    mem.add(SeqNo::MAX, ValueKind::Put, b"a", b"max");
+    assert_eq!(mem.latest(b"a"), Some((SeqNo::MAX, ValueKind::Put)));
+}
