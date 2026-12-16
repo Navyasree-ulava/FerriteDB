@@ -12,5 +12,7 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   threads against the other engines (not publishable).
 * [2026-12-16, Windows, NVMe](2026-12-16-windows-nvme-phase4.md): Phase 4 against Phase 3, and the cost of
   transactions (not publishable).
+* [2026-12-16, Windows, NVMe](2026-12-16-windows-nvme-phase5-diagnosis.md): Phase 5 diagnosis of write scaling and
+  uniform reads (not publishable).
 
 `python bench/summarize.py FILE.jsonl` prints the tables.
