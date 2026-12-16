@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --exclude ferrite-bench --all-targets
+      - run: cargo +1.89 check --workspace --exclude ferrite-bench --all-targets
 
   # Undefined-behaviour checking for crates with unsafe code (the memtable
   # arena and skiplist from Phase 1 on).
@@ -66,7 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo miri test -p ferrite-core -p ferrite-memtable
+      - run: cargo +nightly miri test -p ferrite-core -p ferrite-memtable
         env:
           # StdFs tests touch the real file system.
           MIRIFLAGS: -Zmiri-disable-isolation
