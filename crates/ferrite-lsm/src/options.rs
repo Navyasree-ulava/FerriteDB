@@ -76,9 +76,12 @@ pub struct Options {
     pub wal_recovery_mode: RecoveryMode,
     /// Let the members of a write group insert their own batches into the
     /// memtable in parallel, each on its own thread, after the group's single
-    /// WAL write. Off, the group leader inserts the whole group. The results
-    /// are the same either way; a group becomes visible to readers only once
-    /// every member's insert has finished.
+    /// WAL write. This applies only to groups whose followers' batches total
+    /// at least 32 KiB: for smaller ones, waking the followers costs more
+    /// than their inserts. Otherwise, and always with the option off, the
+    /// group leader inserts the whole group. The results are the same either
+    /// way; a group becomes visible to readers only once every member's
+    /// insert has finished.
     pub concurrent_memtable_writes: bool,
 }
 

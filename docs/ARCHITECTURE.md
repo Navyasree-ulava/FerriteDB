@@ -314,7 +314,12 @@ group may be in the WAL). `Db::flush` is a queue entry too, so it runs
 between groups.
 
 With `Options::concurrent_memtable_writes` (on by default), a group of more
-than one writer **inserts into the memtable in parallel**. After the single
+than one writer **inserts into the memtable in parallel** if its accepted
+followers' batches total at least 32 KiB (`CONCURRENT_INSERT_MIN_BYTES`).
+Below that, the wake-ups and the leader's wait cost more than the inserts:
+with 100 B values, parallel inserts were measurably slower at every thread
+count above one (`bench-results/2026-12-16-windows-nvme-phase5-diagnosis.md`).
+The threshold itself is a starting value. For a parallel group, after the single
 WAL write the leader hands each follower an `Arc` to the memtable and the
 sequence number of its first entry (contiguous, in queue order, matching the
 merged WAL record), inserts its own batch, and waits on a count-down latch.
@@ -331,7 +336,8 @@ the group's entries stay invisible and every later write fails. The group's
 drop guard also waits on the latch, so a panicking leader cannot hand on
 leadership while its followers are still inserting. Followers return only
 after the publish, so every writer reads its own write. With the option off,
-or in a group of one, the leader inserts the whole group itself.
+below the threshold, or in a group of one, the leader inserts the whole group
+itself.
 
 ### Background flush and compaction
 

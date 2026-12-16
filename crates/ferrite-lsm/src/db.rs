@@ -21,8 +21,9 @@
 //!   `Error::Conflict` and are left out of the WAL record, the durability,
 //!   the sequence numbers and the inserts. See `DbInner::validate`.
 //! * Memtable inserts within a group run in parallel when
-//!   `Options::concurrent_memtable_writes` is on (the default) and the group
-//!   has more than one member. After the WAL write the leader gives each
+//!   `Options::concurrent_memtable_writes` is on (the default), the group has
+//!   more than one member with entries and the accepted followers' batches
+//!   total at least `CONCURRENT_INSERT_MIN_BYTES`. After the WAL write the leader gives each
 //!   follower an `Arc` to the memtable and the sequence number of its first
 //!   entry (numbered as in the merged record), inserts its own batch, and
 //!   waits on a [`Latch`] until every follower has inserted and counted it
@@ -216,6 +217,10 @@ pub(crate) struct DbInner {
     /// Test hook: followers panic half-way through a concurrent insert.
     #[cfg(test)]
     pub(crate) panic_in_follower_insert: AtomicBool,
+    /// Test hook: replaces [`CONCURRENT_INSERT_MIN_BYTES`]. Starts at 0, so
+    /// that tests reach the parallel path with small batches.
+    #[cfg(test)]
+    pub(crate) concurrent_insert_min_bytes: std::sync::atomic::AtomicUsize,
     /// Test counter: groups whose members inserted concurrently.
     #[cfg(test)]
     pub(crate) concurrent_groups: std::sync::atomic::AtomicUsize,
@@ -377,6 +382,8 @@ impl Db {
             counters,
             #[cfg(test)]
             panic_in_follower_insert: Default::default(),
+            #[cfg(test)]
+            concurrent_insert_min_bytes: Default::default(),
             #[cfg(test)]
             concurrent_groups: Default::default(),
             #[cfg(test)]
@@ -858,15 +865,20 @@ impl DbInner {
         } else {
             (WriteBatch::new(), 0)
         };
-        // Members that insert entries of their own.
+        // Members that insert entries of their own, and how much of the
+        // group the followers among them bring.
         let mut inserters = usize::from(leader_len > 0);
+        let mut follower_bytes = 0;
         // Followers keep their own batches: with concurrent inserts each
         // inserts its own. The merged batch, in queue order, is the WAL record.
         for (i, m) in members.iter().enumerate().skip(1) {
             if accepted(i) {
                 let follower = m.batch_lock();
                 let follower = follower.as_ref().expect("followers are writes");
-                inserters += usize::from(!follower.is_empty());
+                if !follower.is_empty() {
+                    inserters += 1;
+                    follower_bytes += m.size;
+                }
                 batch.append(follower);
             }
         }
@@ -919,7 +931,9 @@ impl DbInner {
             let appended = log.wal.bytes_written() - before;
             add(&self.counters.wal_bytes_written, appended);
         }
-        let concurrent = self.opts.concurrent_memtable_writes && inserters > 1;
+        let concurrent = self.opts.concurrent_memtable_writes
+            && inserters > 1
+            && follower_bytes >= self.concurrent_insert_min_bytes();
         if concurrent {
             // Each accepted member inserts its own batch on its own thread,
             // numbered as in the merged record. Followers get their own `Arc`
@@ -990,6 +1004,14 @@ impl DbInner {
         #[cfg(test)]
         self.log_commits(records);
         Ok(None)
+    }
+
+    /// Bytes of follower batches from which a group inserts in parallel.
+    fn concurrent_insert_min_bytes(&self) -> usize {
+        #[cfg(test)]
+        return self.concurrent_insert_min_bytes.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        CONCURRENT_INSERT_MIN_BYTES
     }
 
     /// Test hook: the [`CommitRecord`]s of a group about to be numbered from
@@ -1592,6 +1614,19 @@ fn micros_since(start: Instant) -> u64 {
 const MAX_GROUP_BYTES: usize = 1 << 20;
 /// A group led by a batch this small grows by at most this much.
 const SMALL_GROUP_SLACK: usize = 128 << 10;
+
+/// A write group hands its followers their own memtable inserts only if their
+/// accepted batches add up to at least this many encoded bytes; below it the
+/// leader inserts the whole group.
+///
+/// Handing out an insert costs a thread wake-up and makes the leader wait on a
+/// latch, which is more than a small insert takes. With 100 B values and 2 to
+/// 8 writers, leader-only inserts were 19-34% faster, and the leader spent
+/// 17-27% of the run waiting for followers
+/// (`bench-results/2026-12-16-windows-nvme-phase5-diagnosis.md`). Large batches
+/// were not measured there: 32 KiB is a starting point, not a measured
+/// crossover.
+pub(crate) const CONCURRENT_INSERT_MIN_BYTES: usize = 32 << 10;
 
 /// Orders durabilities by the guarantee they give, for the join rule.
 fn strength(d: Durability) -> u8 {

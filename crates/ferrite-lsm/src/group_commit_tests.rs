@@ -528,6 +528,75 @@ fn concurrent_memtable_writes_off_gives_the_same_results() {
     assert_eq!(on, off);
 }
 
+/// Commits one group at the production threshold, made of a leader with a
+/// `leader_bytes` batch and one follower per entry of `follower_bytes` (sizes
+/// as `WriteBatch::approximate_bytes`). Returns `concurrent_insert_groups`.
+fn concurrent_inserts_for_group(leader_bytes: usize, follower_bytes: &[usize]) -> u64 {
+    let (_mem, gate, db) = open_gated(Options::default());
+    db.inner
+        .concurrent_insert_min_bytes
+        .store(super::db::CONCURRENT_INSERT_MIN_BYTES, Ordering::SeqCst);
+    let batches: Vec<WriteBatch> = std::iter::once(&leader_bytes)
+        .chain(follower_bytes)
+        .enumerate()
+        .map(|(i, &size)| {
+            let key = format!("k{i}");
+            let len = (0..size)
+                .rev()
+                .find(|&len| {
+                    let mut b = WriteBatch::new();
+                    b.put(&key, vec![b'v'; len]);
+                    b.approximate_bytes() <= size
+                })
+                .unwrap();
+            let mut b = WriteBatch::new();
+            b.put(&key, vec![b'v'; len]);
+            assert_eq!(b.approximate_bytes(), size);
+            b
+        })
+        .collect();
+    gate.arm();
+    std::thread::scope(|s| {
+        let db = &db;
+        let mut handles = vec![s.spawn(|| put_with(db, "blocker", Durability::Sync))];
+        gate.wait_until_blocked();
+        for b in &batches {
+            handles.push(s.spawn(move || db.write_with(b, Durability::Sync)));
+            let queued = handles.len();
+            wait_for("the writer to queue", || db.inner.queue_len() == queued);
+        }
+        gate.release();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+    });
+    let s = db.stats();
+    assert_eq!(s.write_groups, 2);
+    assert_eq!(s.grouped_writers, 2 + follower_bytes.len() as u64);
+    for i in 0..batches.len() {
+        assert!(db.get(format!("k{i}")).unwrap().is_some(), "k{i}");
+    }
+    s.concurrent_insert_groups
+}
+
+#[test]
+fn a_group_under_the_threshold_is_inserted_by_the_leader() {
+    let t = super::db::CONCURRENT_INSERT_MIN_BYTES;
+    assert_eq!(concurrent_inserts_for_group(100, &[100; 4]), 0);
+    assert_eq!(concurrent_inserts_for_group(100, &[t - 1]), 0);
+    // The leader's own batch does not count.
+    assert_eq!(concurrent_inserts_for_group(t, &[100]), 0);
+}
+
+#[test]
+fn a_group_at_or_over_the_threshold_inserts_in_parallel() {
+    let t = super::db::CONCURRENT_INSERT_MIN_BYTES;
+    assert_eq!(concurrent_inserts_for_group(100, &[t]), 1);
+    assert_eq!(concurrent_inserts_for_group(100, &[t + 1]), 1);
+    // The followers count together.
+    assert_eq!(concurrent_inserts_for_group(100, &[t / 2; 2]), 1);
+}
+
 const THREADS: usize = 8;
 
 fn key(thread: usize, i: usize) -> String {
