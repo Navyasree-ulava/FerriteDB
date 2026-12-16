@@ -5,6 +5,7 @@
 //! they must not add caching, batching or other work that would make the
 //! engine look faster or slower than its normal API.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::report::EngineSnapshot;
@@ -12,6 +13,7 @@ use crate::{BenchResult, Durability};
 
 mod btreemap;
 mod ferritedb;
+pub use self::ferritedb::parse_ferrite_opts;
 #[cfg(feature = "fjall")]
 mod fjall;
 #[cfg(feature = "lmdb")]
@@ -52,6 +54,11 @@ pub trait KvEngine: Send + Sync {
     /// inside the timed window.
     fn stats_snapshot(&self) -> Option<EngineSnapshot> {
         None
+    }
+    /// Waits until background work caused by earlier writes has finished.
+    /// Called between the preload and the timed phase with `--settle`.
+    fn settle(&self) -> BenchResult<()> {
+        Ok(())
     }
     /// Makes all previous writes durable.
     fn flush(&self) -> BenchResult<()>;
@@ -106,11 +113,32 @@ pub fn available() -> Vec<EngineInfo> {
 
 /// Opens engine `name` with its data in `dir` (an empty directory).
 pub fn open(name: &str, dir: &Path, durability: Durability) -> BenchResult<Box<dyn KvEngine>> {
+    open_with(name, dir, durability, &BTreeMap::new())
+}
+
+/// Like [`open`], with FerriteDB option overrides (see
+/// [`parse_ferrite_opts`]). Other engines reject a non-empty map.
+pub fn open_with(
+    name: &str,
+    dir: &Path,
+    durability: Durability,
+    ferrite_opts: &BTreeMap<String, String>,
+) -> BenchResult<Box<dyn KvEngine>> {
+    if name != "ferritedb" && !ferrite_opts.is_empty() {
+        return Err(format!(
+            "--ferrite-opt is only supported by the ferritedb engine, not {name:?}"
+        )
+        .into());
+    }
     // `dir` is unused when only in-memory engines are compiled in.
     let _ = (dir, durability);
     match name {
         "btreemap" => Ok(Box::new(btreemap::BTreeMapEngine::default())),
-        "ferritedb" => Ok(Box::new(ferritedb::FerriteEngine::open(dir, durability)?)),
+        "ferritedb" => Ok(Box::new(ferritedb::FerriteEngine::open(
+            dir,
+            durability,
+            ferrite_opts,
+        )?)),
         #[cfg(feature = "fjall")]
         "fjall" => Ok(Box::new(fjall::FjallEngine::open(dir, durability)?)),
         #[cfg(feature = "lmdb")]

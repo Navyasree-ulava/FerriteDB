@@ -36,6 +36,11 @@ pub struct RunConfig {
     pub scan_len: usize,
     /// Run read-modify-writes as transactions. FerriteDB and ycsb-f only.
     pub txn: bool,
+    /// Wait for the engine's background work between the preload and the
+    /// timed phase.
+    pub settle: bool,
+    /// FerriteDB option overrides, from [`engines::parse_ferrite_opts`].
+    pub ferrite_opts: BTreeMap<String, String>,
     /// Parent directory for the run's data directory. Should be on the disk
     /// being measured, never a tmpfs.
     pub data_root: PathBuf,
@@ -173,7 +178,9 @@ impl Client {
 
 /// Runs one benchmark and returns its report.
 pub fn run(cfg: &RunConfig) -> BenchResult<Report> {
-    run_with(cfg, |dir| engines::open(&cfg.engine, dir, cfg.durability))
+    run_with(cfg, |dir| {
+        engines::open_with(&cfg.engine, dir, cfg.durability, &cfg.ferrite_opts)
+    })
 }
 
 fn run_with(
@@ -223,6 +230,10 @@ fn run_with(
     } else {
         None
     };
+
+    if cfg.settle {
+        engine.settle()?;
+    }
 
     let ops = if cfg.workload == Workload::Fillseq {
         cfg.num_keys
@@ -348,6 +359,8 @@ fn run_with(
         seed: cfg.seed,
         threads: cfg.threads,
         txn: cfg.txn,
+        settle: cfg.settle,
+        ferrite_opts: cfg.ferrite_opts.clone(),
         aborts,
         load_secs,
         elapsed_secs: elapsed,
@@ -386,6 +399,8 @@ mod tests {
             threads: 1,
             scan_len: 10,
             txn: false,
+            settle: false,
+            ferrite_opts: BTreeMap::new(),
             data_root: std::env::temp_dir().join("ferrite-bench-tests"),
             keep_data: false,
         }
@@ -472,6 +487,35 @@ mod tests {
         assert!(stats.block_cache_misses > 0, "{stats:?}");
         assert!(stats.files_start.iter().sum::<usize>() > 0, "{stats:?}");
         assert!(stats.tables_searched.iter().sum::<u64>() > 0, "{stats:?}");
+    }
+
+    #[test]
+    fn settle_and_ferrite_opts_are_recorded() {
+        let c = RunConfig {
+            engine: "ferritedb".into(),
+            settle: true,
+            ferrite_opts: BTreeMap::from([("block_cache_bytes".into(), "0".into())]),
+            ..cfg(Workload::Readrandom)
+        };
+        let r = run(&c).unwrap();
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["settle"], true);
+        assert_eq!(json["ferrite_opts"]["block_cache_bytes"], "0");
+        assert_eq!(r.engine_stats.unwrap().block_cache_hits, 0);
+
+        let json = serde_json::to_value(run(&cfg(Workload::Readrandom)).unwrap()).unwrap();
+        assert!(json.get("settle").is_none());
+        assert!(json.get("ferrite_opts").is_none());
+    }
+
+    #[test]
+    fn ferrite_opts_reject_other_engines() {
+        let c = RunConfig {
+            ferrite_opts: BTreeMap::from([("block_cache_bytes".into(), "0".into())]),
+            ..cfg(Workload::Readrandom)
+        };
+        let e = run(&c).unwrap_err().to_string();
+        assert!(e.contains("ferritedb engine"), "{e}");
     }
 
     #[test]

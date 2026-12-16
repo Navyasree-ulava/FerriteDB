@@ -2,7 +2,7 @@
 
 Runs with different client thread counts are separate configurations. Schema 1
 reports have no `threads` field; they were all single-threaded. Runs with
---txn get their own column.
+--txn, --settle or --ferrite-opt get their own column per combination.
 
 Usage: python bench/summarize.py RESULTS.jsonl
 """
@@ -13,14 +13,26 @@ import sys
 from collections import defaultdict
 
 
+def label(r):
+    """Column name: the engine plus every flag that makes runs incomparable."""
+    name = r["engine"]
+    if r.get("txn"):
+        name += " (txn)"
+    if r.get("settle"):
+        name += " (settle)"
+    opts = r.get("ferrite_opts")
+    if opts:
+        name += " (" + ", ".join(f"{k}={v}" for k, v in sorted(opts.items())) + ")"
+    return name
+
+
 def main(path):
     runs = defaultdict(list)
     with open(path, encoding="utf-8") as f:
         for line in f:
             r = json.loads(line)
             key = (r["workload"], r["durability"], r["num_keys"], r.get("threads", 1))
-            engine = r["engine"] + (" (txn)" if r.get("txn") else "")
-            runs[key, engine].append(r)
+            runs[key, label(r)].append(r)
 
     engines = sorted({engine for _, engine in runs})
     for title, pick, fmt in [

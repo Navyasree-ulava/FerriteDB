@@ -9,6 +9,7 @@
 //! Since flush and compaction moved to background threads, `Db::flush` waits
 //! for the memtable flush only, not for compactions it triggers.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use ferritedb::{Db, Options, WriteBatch};
@@ -19,13 +20,67 @@ use crate::{BenchResult, Durability};
 
 const LOAD_BATCH: usize = 10_000;
 
+/// Parses `--ferrite-opt key=value` arguments. Values are returned in
+/// canonical form, so equal settings are recorded identically in reports.
+pub fn parse_ferrite_opts(args: &[String]) -> BenchResult<BTreeMap<String, String>> {
+    let mut opts = BTreeMap::new();
+    for arg in args {
+        let (key, value) = arg
+            .split_once('=')
+            .ok_or_else(|| format!("--ferrite-opt {arg:?}: expected key=value"))?;
+        let value = set_option(&mut Options::default(), key, value)?;
+        if opts.insert(key.to_owned(), value).is_some() {
+            return Err(format!("--ferrite-opt {key} was given more than once").into());
+        }
+    }
+    Ok(opts)
+}
+
+/// Applies one override to `options` and returns the value in canonical form.
+fn set_option(options: &mut Options, key: &str, value: &str) -> BenchResult<String> {
+    let bad = |want: &str| format!("--ferrite-opt {key}: expected {want}, got {value:?}");
+    match key {
+        "concurrent_memtable_writes" => {
+            let v: bool = value.parse().map_err(|_| bad("true or false"))?;
+            options.concurrent_memtable_writes = v;
+            Ok(v.to_string())
+        }
+        "block_cache_bytes" => {
+            let v: usize = value.parse().map_err(|_| bad("a number of bytes"))?;
+            options.block_cache_bytes = v;
+            Ok(v.to_string())
+        }
+        "write_buffer_size" => {
+            let v: usize = value
+                .parse()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| bad("a positive number of bytes"))?;
+            options.write_buffer_size = v;
+            Ok(v.to_string())
+        }
+        _ => Err(format!(
+            "--ferrite-opt: unknown key {key:?}; expected concurrent_memtable_writes, \
+             block_cache_bytes or write_buffer_size"
+        )
+        .into()),
+    }
+}
+
 pub(super) struct FerriteEngine {
     db: Db,
 }
 
 impl FerriteEngine {
-    pub(super) fn open(dir: &Path, durability: Durability) -> BenchResult<Self> {
+    pub(super) fn open(
+        dir: &Path,
+        durability: Durability,
+        overrides: &BTreeMap<String, String>,
+    ) -> BenchResult<Self> {
         let mut options = Options::default();
+        for (key, value) in overrides {
+            set_option(&mut options, key, value)?;
+        }
         options.durability = match durability {
             Durability::Sync => ferritedb::Durability::Sync,
             Durability::Buffered => ferritedb::Durability::Buffered,
@@ -114,6 +169,10 @@ impl KvEngine for FerriteEngine {
         })
     }
 
+    fn settle(&self) -> BenchResult<()> {
+        Ok(self.db.wait_for_compactions()?)
+    }
+
     fn flush(&self) -> BenchResult<()> {
         Ok(self.db.flush()?)
     }
@@ -124,9 +183,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ferrite_opts_are_parsed_and_canonicalized() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            parse_ferrite_opts(&args).map_err(|e| e.to_string())
+        };
+        let opts = parse(&[
+            "write_buffer_size=04096",
+            "concurrent_memtable_writes=false",
+            "block_cache_bytes=0",
+        ])
+        .unwrap();
+        let mut options = Options::default();
+        for (key, value) in &opts {
+            set_option(&mut options, key, value).unwrap();
+        }
+        assert_eq!(options.write_buffer_size, 4096);
+        assert_eq!(opts["write_buffer_size"], "4096");
+        assert!(!options.concurrent_memtable_writes);
+        assert_eq!(options.block_cache_bytes, 0);
+
+        for (args, message) in [
+            (vec!["nope=1"], "unknown key"),
+            (vec!["block_cache_bytes"], "expected key=value"),
+            (vec!["block_cache_bytes=lots"], "a number of bytes"),
+            (vec!["write_buffer_size=0"], "a positive number"),
+            (vec!["concurrent_memtable_writes=1"], "true or false"),
+            (
+                vec!["block_cache_bytes=1", "block_cache_bytes=2"],
+                "more than once",
+            ),
+        ] {
+            let e = parse(&args).unwrap_err();
+            assert!(e.contains(message), "{args:?}: {e}");
+        }
+    }
+
+    #[test]
     fn a_conflicting_commit_is_counted_and_retried() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = FerriteEngine::open(dir.path(), Durability::Buffered).unwrap();
+        let engine =
+            FerriteEngine::open(dir.path(), Durability::Buffered, &BTreeMap::new()).unwrap();
         let db = &engine.db;
         db.put(b"k", b"old").unwrap();
         let mut attempts = 0;

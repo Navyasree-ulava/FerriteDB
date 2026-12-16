@@ -109,6 +109,28 @@ a conflict is retried in a new transaction until it succeeds. Reads stay plain
 alternating before/after comparison against the build in `OLD_CHECKOUT`, plus
 the transactional runs on the current build.
 
+### Settling and FerriteDB options
+
+`--settle` waits, after the preload and before the timed phase, until the
+engine has no background work left from the preload. For FerriteDB this is
+`Db::wait_for_compactions`; the other adapters do nothing. The wait is not part
+of `load_secs` or of throughput. It is off by default, so by default flushes
+and compactions triggered by the preload can overlap the timed phase. Reports
+from such runs carry `"settle": true`; the field is absent otherwise.
+
+`--ferrite-opt key=value` (repeatable) overrides one FerriteDB option for
+diagnosing or tuning runs. It is an error with any other engine.
+
+| Key | Value |
+|---|---|
+| `concurrent_memtable_writes` | `true` or `false` |
+| `block_cache_bytes` | bytes; `0` disables the cache |
+| `write_buffer_size` | bytes, greater than 0 |
+
+The overrides are recorded in the report as `ferrite_opts` (absent when there
+are none). `bench/summarize.py` gives each combination of `--txn`, `--settle`
+and overrides its own column, so such runs are never merged with default ones.
+
 ## Durability: compare like with like
 
 The most common way engine comparisons mislead is comparing a synced engine

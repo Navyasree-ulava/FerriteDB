@@ -50,6 +50,13 @@ pub struct Report {
     /// false, which is also what a report without the field means.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub txn: bool,
+    /// Whether the engine was left to finish its background work between the
+    /// preload and the timed phase (`--settle`). Omitted when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub settle: bool,
+    /// FerriteDB options overridden with `--ferrite-opt`. Omitted when empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ferrite_opts: BTreeMap<String, String>,
     /// Commits that failed with a conflict and were retried. Zero without
     /// `--txn`; reports from before the field existed had none.
     pub aborts: u64,
@@ -249,6 +256,15 @@ impl Report {
         if self.env.build_profile == "debug" {
             let _ = writeln!(s, "  WARNING: debug build; these numbers are meaningless");
         }
+        if self.settle {
+            let _ = writeln!(
+                s,
+                "  settle        waited for background work before timing"
+            );
+        }
+        for (key, value) in &self.ferrite_opts {
+            let _ = writeln!(s, "  ferrite-opt   {key}={value}");
+        }
         if let Some(load) = self.load_secs {
             let _ = writeln!(s, "  preload       {load:.2} s (untimed)");
         }
@@ -354,6 +370,8 @@ mod tests {
             seed: 0,
             threads: 1,
             txn: false,
+            settle: false,
+            ferrite_opts: BTreeMap::new(),
             aborts: 0,
             load_secs: None,
             elapsed_secs: 1.0,

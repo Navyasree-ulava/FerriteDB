@@ -51,6 +51,16 @@ struct Cli {
     #[arg(long)]
     txn: bool,
 
+    /// Wait for the engine's background work to finish after the preload,
+    /// before the timed phase (currently only ferritedb does anything).
+    #[arg(long)]
+    settle: bool,
+
+    /// Override a FerriteDB option, as key=value (repeatable). Keys:
+    /// concurrent_memtable_writes, block_cache_bytes, write_buffer_size.
+    #[arg(long = "ferrite-opt", value_name = "KEY=VALUE")]
+    ferrite_opts: Vec<String>,
+
     /// Maximum keys per scan.
     #[arg(long, default_value_t = 100)]
     scan_len: usize,
@@ -94,6 +104,8 @@ fn main() -> BenchResult<()> {
         threads: cli.threads,
         scan_len: cli.scan_len,
         txn: cli.txn,
+        settle: cli.settle,
+        ferrite_opts: engines::parse_ferrite_opts(&cli.ferrite_opts)?,
         data_root: cli.data_dir,
         keep_data: cli.keep_data,
     };
