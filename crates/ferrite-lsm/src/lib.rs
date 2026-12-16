@@ -15,7 +15,8 @@
 //!   locking and shutdown rules); write stalls still to come.
 //! * **Phase 4 (in progress):** snapshots ([`Snapshot`]) that pin a
 //!   sequence number and keep the versions they can see alive through
-//!   compaction (see the `snapshot` module docs); transactions to come.
+//!   compaction (see the `snapshot` module docs), and optimistic
+//!   transactions ([`Transaction`]) on top of them.
 
 pub mod batch;
 mod compaction;
@@ -31,6 +32,7 @@ mod snapshot;
 mod stats;
 mod super_version;
 mod table_cache;
+mod txn;
 pub mod version_edit;
 pub mod version_set;
 
@@ -46,6 +48,8 @@ mod db_tests;
 mod group_commit_tests;
 #[cfg(test)]
 mod snapshot_tests;
+#[cfg(test)]
+mod txn_tests;
 
 pub use batch::{BatchEntry, WriteBatch};
 pub use db::Db;
@@ -53,6 +57,7 @@ pub use db_iter::DbIterator;
 pub use options::{Durability, Options, RecoveryMode};
 pub use snapshot::Snapshot;
 pub use stats::{LevelStats, Stats};
+pub use txn::{Transaction, TxnIterator};
 
 /// Number of levels in the tree (L0 through L6).
 pub const NUM_LEVELS: usize = 7;

@@ -426,6 +426,11 @@ impl Db {
             .map(|_| ())
     }
 
+    /// The durability of writes that do not choose one.
+    pub(crate) fn default_durability(&self) -> Durability {
+        self.inner.opts.durability
+    }
+
     /// Commits `batch` only if no key it writes, and no key in `read_keys`,
     /// was written by anyone after `snapshot` (first committer wins);
     /// otherwise fails with [`Error::Conflict`] and writes nothing. The
@@ -436,8 +441,6 @@ impl Db {
     /// group. Taking the snapshot by reference keeps it registered until the
     /// check is over: that is what stops compaction from discarding a
     /// tombstone written after it, which the check must still see.
-    // No caller outside tests until the public `Transaction` uses it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn write_checked(
         &self,
         batch: &WriteBatch,

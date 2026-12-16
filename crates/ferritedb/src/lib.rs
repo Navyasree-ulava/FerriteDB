@@ -46,12 +46,30 @@
 //! }
 //! ```
 //!
-//! Status: Phase 4 in progress (snapshots; transactions to come). See
-//! `docs/ROADMAP.md`.
+//! A [`Transaction`] reads from a snapshot and commits its writes atomically,
+//! or fails with [`Error::Conflict`] if someone else wrote the same keys
+//! first. See its documentation for a retry loop, and for write skew and
+//! [`Transaction::get_for_update`].
+//!
+//! ```no_run
+//! use ferritedb::{Db, Options};
+//!
+//! # fn main() -> ferritedb::Result<()> {
+//! let db = Db::open("path/to/db", Options::default())?;
+//! let mut txn = db.transaction();
+//! if txn.get_for_update(b"key")?.is_none() {
+//!     txn.put(b"key", b"first");
+//! }
+//! txn.commit()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Status: Phase 4 in progress. See `docs/ROADMAP.md`.
 
 pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};
 pub use ferrite_lsm::{
     BatchEntry, Db, DbIterator, Durability, LevelStats, Options, RecoveryMode, Snapshot, Stats,
-    WriteBatch,
+    Transaction, TxnIterator, WriteBatch,
 };
