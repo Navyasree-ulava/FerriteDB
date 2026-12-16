@@ -122,6 +122,39 @@ Thread interleavings are not reproducible from the seed alone (the seed fixes
 each thread's operations, not the scheduler), so a failure may need several
 runs with the same seed to reappear.
 
+## Process-kill crash loop
+
+`crates/ferritedb/tests/kill.rs` re-runs its own test binary as a child
+process, which writes batches of two keys from four threads (mixed `Sync` and
+`Buffered`) to a database in a temporary directory and prints an
+acknowledgement after each write returns. The parent kills the child 10-300 ms
+after it has opened the database, reopens the directory and checks that every
+acknowledged write is present, each thread's writes are a gap-free prefix with
+at most the one in-flight write beyond the acknowledged ones, batches are
+whole, and there are no unknown keys or wrong values. Five children in a row
+use the same directory, and each recovery must also reproduce what the earlier
+ones returned.
+
+A process kill leaves the OS page cache intact, so this does not test power
+loss; that is what the `MemFs` crash tests are for.
+
+It is `#[ignore]`d, and runs nightly on Linux, Windows and macOS
+(`.github/workflows/kill.yml`, which can also be started by hand).
+
+```sh
+cargo test -p ferritedb --release --test kill -- --ignored --nocapture
+FERRITE_KILL_ITERS=500 cargo test -p ferritedb --release --test kill -- --ignored --nocapture
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FERRITE_KILL_ITERS` | 25 | children spawned and killed (about 0.3 s each) |
+| `FERRITE_KILL_SEED` | current time | seed for kill times and durability choices (decimal or `0x` hex); printed when the test fails |
+
+When the test fails it keeps the database directory and prints its path. The
+seed does not fix the scheduler or the exact instruction a kill lands on, so a
+failure may need several runs to reappear.
+
 ## Reproducing failures
 
 Every randomized test prints its seed on failure. Re-run with that seed

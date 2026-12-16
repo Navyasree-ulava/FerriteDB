@@ -1,0 +1,29 @@
+name: Kill test
+
+# Long-running, so it stays out of ci.yml and off the PR path.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # A writer process is killed on a real disk in a loop, and the database is
+  # verified after every kill (see docs/TESTING.md).
+  kill:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p ferritedb --release --test kill -- --ignored --nocapture
+        env:
+          FERRITE_KILL_ITERS: 500
