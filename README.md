@@ -4,12 +4,13 @@ An embedded key-value storage engine written from scratch in Rust: an
 LSM-tree with its own write-ahead log, memtable, SSTable format, compaction
 and MVCC. No existing database engine is used internally.
 
-> **Status: Phase 3 of [the roadmap](docs/ROADMAP.md), in progress.** Reads,
+> **Status: Phase 3 of [the roadmap](docs/ROADMAP.md) complete.** Reads,
 > writes, range scans, crash recovery, leveled compaction, bloom filters and
 > a block cache work and are tested. Concurrent writers share WAL writes
 > through group commit and insert into the memtable in parallel; flushes and
-> compactions run on background threads. Write stalls on L0 growth are not
-> in yet, and there is no MVCC API. Not ready for production use.
+> compactions run on background threads, and writers are slowed when
+> compaction falls behind. There is no MVCC API yet. Not ready for production
+> use.
 
 ```rust
 use ferritedb::{Db, Options};

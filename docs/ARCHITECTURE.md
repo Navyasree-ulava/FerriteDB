@@ -329,3 +329,11 @@ The storage engine stays a sorted byte-string map; SQL is a layer above it:
 Dependencies point downward only: `ferritedb → ferrite-lsm → {wal, memtable,
 sstable, cache} → ferrite-core`. Only `ferrite-bench` links other database
 engines.
+
+## Known behaviour: a failed write can reappear
+
+A write group is logged before it is applied. If the group fails after its WAL
+record was written (a failed sync, or a panic while inserting into the
+memtable), every writer in it gets an error and the database refuses further
+writes, but the record may still be replayed on the next open. An error from a
+write therefore means "not known to be committed", not "known to be absent".

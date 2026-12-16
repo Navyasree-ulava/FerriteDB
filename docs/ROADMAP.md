@@ -61,7 +61,11 @@ improve, which is still to be profiled.
 - Per-level write/read/space amplification statistics
 - **Benchmark:** readrandom, YCSB B/C against Phase 1
 
-## Phase 3: concurrency
+## Phase 3: concurrency ✅
+
+Done, with [thread-scaling results](../bench-results/2026-12-16-windows-nvme-scaling.md) on Windows.
+Synced writes scale 3.4x from 1 to 8 threads. Buffered writes do not scale,
+which is left for the profile-driven work in Phase 5.
 
 - Group commit in the WAL
 - `SuperVersion` published via atomic swap; lock-free reads

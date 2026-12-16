@@ -8,5 +8,7 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   development baseline (not publishable; see the file for why).
 * [2026-12-11, Windows, NVMe](2026-12-11-windows-nvme.md): Phase 2 against
   Phase 1 on the same machine (not publishable).
+* [2026-12-16, Windows, NVMe](2026-12-16-windows-nvme-scaling.md): Phase 3 thread scaling, 1 to 8 client
+  threads against the other engines (not publishable).
 
 `python bench/summarize.py FILE.jsonl` prints the tables.
