@@ -18,7 +18,7 @@ use ferrite_wal::{LogReader, RecoveryMode};
 use crate::filename::FileKind;
 use crate::{Db, Durability, Options, WriteBatch};
 
-const DIR: &str = "/db";
+pub(crate) const DIR: &str = "/db";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Default)]
@@ -35,7 +35,7 @@ struct GateState {
 }
 
 #[derive(Debug, Default)]
-struct Gate {
+pub(crate) struct Gate {
     state: Mutex<GateState>,
     changed: Condvar,
 }
@@ -45,7 +45,7 @@ impl Gate {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn arm(&self) {
+    pub(crate) fn arm(&self) {
         self.lock().armed = true;
     }
 
@@ -53,11 +53,11 @@ impl Gate {
         self.lock().fail = true;
     }
 
-    fn panic_from_now_on(&self) {
+    pub(crate) fn panic_from_now_on(&self) {
         self.lock().panic = true;
     }
 
-    fn wait_until_blocked(&self) {
+    pub(crate) fn wait_until_blocked(&self) {
         let st = self.lock();
         let (st, timeout) = self
             .changed
@@ -66,12 +66,12 @@ impl Gate {
         assert!(!timeout.timed_out() && st.blocked, "no WAL sync blocked");
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.lock().blocked = false;
         self.changed.notify_all();
     }
 
-    fn syncs(&self) -> usize {
+    pub(crate) fn syncs(&self) -> usize {
         self.lock().syncs
     }
 
@@ -189,7 +189,7 @@ impl FileSystem for GatedFs {
     }
 }
 
-fn open_gated(opts: Options) -> (Arc<MemFs>, Arc<Gate>, Db) {
+pub(crate) fn open_gated(opts: Options) -> (Arc<MemFs>, Arc<Gate>, Db) {
     let mem = Arc::new(MemFs::new());
     let gate = Arc::new(Gate::default());
     let fs = Arc::new(GatedFs {
@@ -200,12 +200,12 @@ fn open_gated(opts: Options) -> (Arc<MemFs>, Arc<Gate>, Db) {
     (mem, gate, db)
 }
 
-fn open_mem(fs: &Arc<MemFs>, opts: Options) -> Db {
+pub(crate) fn open_mem(fs: &Arc<MemFs>, opts: Options) -> Db {
     Db::open_with_fs(fs.clone() as Arc<dyn FileSystem>, DIR, opts).unwrap()
 }
 
 /// Every record in the WAL files now in the directory, oldest first.
-fn wal_records(fs: &MemFs) -> Vec<WriteBatch> {
+pub(crate) fn wal_records(fs: &MemFs) -> Vec<WriteBatch> {
     let mut wals: Vec<u64> = fs
         .list_dir(Path::new(DIR))
         .unwrap()
@@ -228,7 +228,7 @@ fn wal_records(fs: &MemFs) -> Vec<WriteBatch> {
     records
 }
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");

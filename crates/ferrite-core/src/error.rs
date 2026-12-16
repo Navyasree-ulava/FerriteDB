@@ -28,6 +28,10 @@ pub enum Error {
     Closed,
     /// Another process (or handle) holds the database lock.
     Locked(String),
+    /// A transaction was not committed: a key it wrote or read for update
+    /// was written by someone else after its snapshot. Nothing of it was
+    /// written; retrying from a new snapshot may succeed.
+    Conflict,
 }
 
 impl Error {
@@ -53,6 +57,11 @@ impl Error {
     pub fn is_corruption(&self) -> bool {
         matches!(self, Error::Corruption(_))
     }
+
+    /// Returns `true` if this is a transaction conflict ([`Error::Conflict`]).
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Error::Conflict)
+    }
 }
 
 impl fmt::Display for Error {
@@ -63,6 +72,9 @@ impl fmt::Display for Error {
             Error::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Error::Closed => f.write_str("database is closed"),
             Error::Locked(what) => write!(f, "{what} is locked by another user"),
+            Error::Conflict => f.write_str(
+                "transaction conflict: a key it wrote or read for update changed after its snapshot",
+            ),
         }
     }
 }
@@ -96,5 +108,9 @@ mod tests {
         assert!(c.is_corruption());
         assert_eq!(c.to_string(), "corruption: bad block");
         assert!(std::error::Error::source(&c).is_none());
+
+        assert!(Error::Conflict.is_conflict());
+        assert!(!c.is_conflict());
+        assert!(Error::Conflict.to_string().contains("conflict"));
     }
 }

@@ -82,8 +82,10 @@ held), so it stays correct after its `Snapshot` is dropped.
 Atomic multi-key writes (`WriteBatch`) take a contiguous range of sequence
 numbers and are published together, by advancing the visible sequence number
 once the whole batch is in the memtable. Optimistic transactions (Phase 4)
-build on this: read at a snapshot, then validate at commit that no key read
-was written after the snapshot.
+build on this: read at a snapshot, then validate at commit that no key
+written, or read with `get_for_update`, was written by anyone after the
+snapshot (first committer wins; see
+[Conflict validation](#conflict-validation)).
 
 ## Write path
 
@@ -100,6 +102,43 @@ was written after the snapshot.
 4. The visible sequence number advances, the leader hands every member the
    result and wakes the writer now at the head. A WAL error fails the whole
    group and stops all later writes.
+
+### Conflict validation
+
+A transactional write (`Db::write_checked`, crate-private; the public
+`Transaction` builds on it) is a queue entry like any other, carrying a
+conflict check: its snapshot's sequence number and the sorted, deduplicated
+keys it writes or read for update. It joins groups with plain writes.
+
+After making room and before numbering the group, the leader, holding `log`,
+walks the members in queue order and keeps the set of user keys written by
+the members it has **accepted** so far (plain or transactional). A checked
+member is rejected with `Error::Conflict` if one of its keys is in that set
+or its newest version, tombstones included (`DbInner::newest_seq`), is newer
+than the snapshot. Holding `log` makes this exact: every earlier group is
+already published or failed (a debug assertion checks that the visible
+number equals the last assigned one), and no other write can commit until
+the group is done. Plain writes are never rejected, and a plain write later
+in the group than a transaction does not conflict with it: it commits after
+the transaction.
+
+Rejected members are left out of everything after validation: the merged
+WAL record, the group's durability, sequence numbering and the concurrent
+insert hand-out. A rejected leader inserts nothing but still leads; a group
+whose members are all rejected (or accepted with empty batches, a
+transaction that only read for update) writes no record and uses no
+sequence number. Rejected members get their own `Conflict`, even if the
+leader later panics; accepted members get the group's result. A read error
+during validation rejects only that member and does not set the background
+error. When no member has a check, validation is one scan of the members:
+no set, no key copies.
+
+The snapshot must stay registered until validation is over: compaction
+keeps the newest version of a key if it is newer than the oldest snapshot,
+so a tombstone written after the snapshot survives even at the bottom
+level, but only while the snapshot is registered. `write_checked` takes the
+`Snapshot` by reference, so it cannot be dropped before the call returns,
+and the call returns only after the leader has validated it.
 
 When the memtable exceeds `write_buffer_size`, the next leader **switches**
 it before writing its group: the memtable becomes immutable and a new
@@ -334,6 +373,10 @@ make that change: a full immutable queue is work for the flush thread, and
 options are validated so that the stop trigger is at least the compaction
 trigger (and at least 1), so L0 at the stop trigger is work for the compaction
 thread. Neither thread needs the `log` lock the leader holds.
+
+A group's memtable insert can fail after its WAL record is written (with
+concurrent inserts or without): the leader then sets the background error,
+because memory no longer matches the log.
 
 Lock order: the write queue is a leaf; otherwise `log`, then `state`, then
 leaf locks (the snapshot list, table cache, block cache shards, the file

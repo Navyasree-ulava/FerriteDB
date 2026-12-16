@@ -160,6 +160,16 @@ impl<'db> Snapshot<'db> {
         Snapshot { db, seq }
     }
 
+    /// The database this snapshot belongs to.
+    pub(crate) fn db(&self) -> &'db Db {
+        self.db
+    }
+
+    /// The sequence number this snapshot reads at, as a [`SeqNo`].
+    pub(crate) fn seqno(&self) -> SeqNo {
+        self.seq
+    }
+
     /// The sequence number this snapshot reads at.
     pub fn sequence(&self) -> u64 {
         self.seq.get()

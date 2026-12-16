@@ -13,6 +13,13 @@
 //!   that last step on every path, including a panic, so leadership is never
 //!   lost. A WAL error fails the whole group and sets `bg_error`, after which
 //!   every write fails.
+//! * Transactional writes ([`Db::write_checked`]) carry a conflict check.
+//!   Under `log`, after making room and before numbering the group, the
+//!   leader validates members in queue order against the keys written by
+//!   members already accepted in the group and the newest version of each
+//!   key ([`DbInner::newest_seq`]). Rejected members get their own
+//!   `Error::Conflict` and are left out of the WAL record, the durability,
+//!   the sequence numbers and the inserts. See `DbInner::validate`.
 //! * Memtable inserts within a group run in parallel when
 //!   `Options::concurrent_memtable_writes` is on (the default) and the group
 //!   has more than one member. After the WAL write the leader gives each
@@ -212,6 +219,12 @@ pub(crate) struct DbInner {
     /// Test counter: groups whose members inserted concurrently.
     #[cfg(test)]
     pub(crate) concurrent_groups: std::sync::atomic::AtomicUsize,
+    /// Test hook: conflict checks ignore writes earlier in the same group.
+    #[cfg(test)]
+    pub(crate) skip_same_group_check: AtomicBool,
+    /// Test hook: the reads of a conflict check fail.
+    #[cfg(test)]
+    pub(crate) fail_conflict_reads: AtomicBool,
 }
 
 impl Db {
@@ -364,6 +377,10 @@ impl Db {
             concurrent_groups: Default::default(),
             #[cfg(test)]
             compaction_ignores_snapshots: AtomicBool::new(false),
+            #[cfg(test)]
+            skip_same_group_check: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_conflict_reads: AtomicBool::new(false),
         });
         inner.delete_obsolete_files()?;
 
@@ -406,6 +423,50 @@ impl Db {
         }
         self.inner
             .join_queue(Writer::new(Some(batch.clone()), durability))
+            .map(|_| ())
+    }
+
+    /// Commits `batch` only if no key it writes, and no key in `read_keys`,
+    /// was written by anyone after `snapshot` (first committer wins);
+    /// otherwise fails with [`Error::Conflict`] and writes nothing. The
+    /// building block for transactions.
+    ///
+    /// The check runs in the write queue, by the group's leader, so it sees
+    /// every write committed before it, including earlier members of its own
+    /// group. Taking the snapshot by reference keeps it registered until the
+    /// check is over: that is what stops compaction from discarding a
+    /// tombstone written after it, which the check must still see.
+    // No caller outside tests until the public `Transaction` uses it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn write_checked(
+        &self,
+        batch: &WriteBatch,
+        durability: Durability,
+        snapshot: &Snapshot<'_>,
+        read_keys: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<()> {
+        if !std::ptr::eq(snapshot.db(), self) {
+            return Err(Error::invalid_argument(
+                "the snapshot belongs to another database",
+            ));
+        }
+        // The written keys are checked too: a write-write conflict is a
+        // conflict whether or not the caller read the key.
+        let mut keys: Vec<Vec<u8>> = read_keys.into_iter().collect();
+        keys.extend(batch.iter().map(|e| entry_key(&e).to_vec()));
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            return Ok(()); // nothing written, nothing read for update
+        }
+        let check = ConflictCheck {
+            snapshot: snapshot.seqno(),
+            keys,
+        };
+        // A batch with no entries still queues: its reads are validated
+        // like anyone else's, and it adds nothing to the WAL record.
+        self.inner
+            .join_queue(Writer::checked(batch.clone(), durability, check))
             .map(|_| ())
     }
 
@@ -666,11 +727,17 @@ impl DbInner {
             db: self,
             members: vec![writer],
             latch: None,
+            rejected: Vec::new(),
             result: None,
         };
         self.gather(&mut group.members);
-        let result = self.commit_group(&group.members, &mut group.latch);
+        let result = self.commit_group(&group.members, &mut group.latch, &mut group.rejected);
         group.result = Some(result.clone().map(|_| ()));
+        // A leader whose own conflict check failed gets its own error; the
+        // group's result is for the members that were accepted.
+        if let Some(Some(e)) = group.rejected.first() {
+            return Err(e.clone());
+        }
         result
     }
 
@@ -724,9 +791,16 @@ impl DbInner {
     }
 
     /// Commits a group: one WAL record and at most one sync for all of it,
-    /// then the memtable. The result applies to every member. If followers
-    /// insert their own batches, `latch` is set to the latch they count down,
-    /// so that the [`Group`] guard can wait for them even after a panic.
+    /// then the memtable. If followers insert their own batches, `latch` is
+    /// set to the latch they count down, so that the [`Group`] guard can wait
+    /// for them even after a panic.
+    ///
+    /// Members with a conflict check are validated first (see
+    /// [`validate`](Self::validate)); `rejected` receives the outcome, and
+    /// stays empty when no member has a check. A rejected member is left out
+    /// of everything that follows: the merged batch, the group's durability,
+    /// the sequence numbers and the memtable inserts. The result applies to
+    /// every accepted member.
     ///
     /// A flush request (always alone) switches a non-empty memtable and
     /// returns the id of the newest memtable it must wait for.
@@ -734,33 +808,66 @@ impl DbInner {
         &self,
         members: &[Arc<Writer>],
         latch: &mut Option<Arc<Latch>>,
+        rejected: &mut Vec<Option<Error>>,
     ) -> Result<Option<u64>> {
         let mut log = self.lock_log();
         let is_flush = members[0].is_flush;
         let mem = {
             let (st, switched) = self.make_room(&mut log, is_flush)?;
             if is_flush {
+                debug_assert!(members.len() == 1 && members[0].check.is_none());
                 return Ok(switched.or_else(|| st.imms.back().map(|imm| imm.id)));
             }
             Arc::clone(&st.mem)
         };
-        let mut batch = members[0]
+        // Every earlier group was published or failed, and a failed one set
+        // `bg_error`, which `make_room` checked: what readers see is exactly
+        // what has been written.
+        debug_assert_eq!(
+            self.read.visible_seq(),
+            log.last_seq.get(),
+            "a write group found an earlier group unpublished"
+        );
+        self.validate(members, rejected);
+        let accepted = |i: usize| rejected.get(i).is_none_or(Option::is_none);
+
+        let leader_batch = members[0]
             .batch_lock()
             .take()
             .expect("only flush requests have no batch");
-        let leader_len = batch.len();
+        let (mut batch, leader_len) = if accepted(0) {
+            let len = leader_batch.len();
+            (leader_batch, len)
+        } else {
+            (WriteBatch::new(), 0)
+        };
+        // Members that insert entries of their own.
+        let mut inserters = usize::from(leader_len > 0);
         // Followers keep their own batches: with concurrent inserts each
         // inserts its own. The merged batch, in queue order, is the WAL record.
-        for m in &members[1..] {
-            batch.append(m.batch_lock().as_ref().expect("followers are writes"));
+        for (i, m) in members.iter().enumerate().skip(1) {
+            if accepted(i) {
+                let follower = m.batch_lock();
+                let follower = follower.as_ref().expect("followers are writes");
+                inserters += usize::from(!follower.is_empty());
+                batch.append(follower);
+            }
+        }
+        if batch.is_empty() {
+            // Everyone was rejected, or only empty batches were accepted:
+            // no WAL record, no sequence number.
+            return Ok(None);
         }
         // The join rule keeps followers no stronger than the leader, but be
-        // explicit: the group gets the strongest durability any member asked for.
+        // explicit: the group gets the strongest durability any accepted
+        // member asked for.
         let durability = members
             .iter()
-            .map(|m| m.durability)
+            .enumerate()
+            .filter(|&(i, _)| accepted(i))
+            .map(|(_, m)| m.durability)
             .max_by_key(|d| strength(*d))
-            .expect("group is not empty");
+            .expect("a non-empty batch has an accepted member");
 
         let first = log
             .last_seq
@@ -791,17 +898,21 @@ impl DbInner {
             let appended = log.wal.bytes_written() - before;
             add(&self.counters.wal_bytes_written, appended);
         }
-        if self.opts.concurrent_memtable_writes && members.len() > 1 {
-            // Each member inserts its own batch on its own thread, numbered
-            // as in the merged record. Followers get their own `Arc` to the
-            // memtable; it cannot be switched anyway while we hold `log`.
+        if self.opts.concurrent_memtable_writes && inserters > 1 {
+            // Each accepted member inserts its own batch on its own thread,
+            // numbered as in the merged record. Followers get their own `Arc`
+            // to the memtable; it cannot be switched anyway while we hold
+            // `log`.
             #[cfg(test)]
             self.concurrent_groups.fetch_add(1, Ordering::SeqCst);
             let group_latch = Arc::new(Latch::new());
             *latch = Some(Arc::clone(&group_latch));
             let mut next = first.get() + leader_len as u64;
-            for m in &members[1..] {
+            for (i, m) in members.iter().enumerate().skip(1) {
                 let len = m.batch_lock().as_ref().map_or(0, WriteBatch::len);
+                if !accepted(i) || len == 0 {
+                    continue; // nothing of it is in the record
+                }
                 let task = InsertTask {
                     mem: Arc::clone(&mem),
                     first: SeqNo::new(next).expect("within the checked group range"),
@@ -824,8 +935,11 @@ impl DbInner {
                 self.set_bg_error(&mut self.lock_state(), e.clone());
                 return Err(e);
             }
-        } else {
-            apply_to_memtable(&mem, &batch)?;
+        } else if let Err(e) = apply_to_memtable(&mem, &batch) {
+            // The group is in the WAL and maybe partly in the memtable, so
+            // memory no longer matches the log: refuse writes, as above.
+            self.set_bg_error(&mut self.lock_state(), e.clone());
+            return Err(e);
         }
         let user_bytes: usize = batch
             .iter()
@@ -840,6 +954,81 @@ impl DbInner {
         // reader that sees `last` sees the whole group.
         self.read.publish_seq(last.get());
         Ok(None)
+    }
+
+    /// Runs the conflict checks of a group's members, in queue order, and
+    /// pushes each member's outcome to `rejected` (`Some` with its error if
+    /// rejected) up to the last member with a check. Does nothing, and
+    /// allocates nothing, if no member has one. Called holding `log`, after
+    /// [`make_room`](Self::make_room), before sequence numbers are assigned.
+    ///
+    /// A checked member is rejected if a key it checks was written by a
+    /// member accepted before it in this group (plain writes included), or
+    /// has a version newer than its snapshot. Holding `log` makes this
+    /// exact: every write committed before the group is published, nothing
+    /// else can commit until we are done, and the version a later write left
+    /// is never discarded while the snapshot is registered (compaction keeps
+    /// the newest version of a key if it is newer than the oldest snapshot,
+    /// tombstones included), which the caller of
+    /// [`Db::write_checked`] guarantees until its write returns.
+    ///
+    /// A read error rejects only the member whose check hit it.
+    fn validate(&self, members: &[Arc<Writer>], rejected: &mut Vec<Option<Error>>) {
+        let Some(last_checked) = members.iter().rposition(|m| m.check.is_some()) else {
+            return;
+        };
+        let sv = self.current_super_version();
+        // The batches of the members that can conflict with a later one.
+        // Locked, not copied; nobody else touches a queued batch until the
+        // leader hands out inserts, after this.
+        let batches: Vec<MutexGuard<'_, Option<WriteBatch>>> = members[..last_checked]
+            .iter()
+            .map(|m| m.batch_lock())
+            .collect();
+        // User keys written by the members accepted so far.
+        let mut written: HashSet<&[u8]> = HashSet::new();
+        for (i, m) in members[..=last_checked].iter().enumerate() {
+            let outcome = m
+                .check
+                .as_ref()
+                .and_then(|check| self.check_conflicts(&sv, check, &written));
+            let ok = outcome.is_none();
+            rejected.push(outcome);
+            if ok && i < last_checked {
+                let batch = batches[i].as_ref().expect("members are writes");
+                written.extend(batch.iter().map(|e| entry_key(&e)));
+            }
+        }
+    }
+
+    /// One member's conflict check; returns why it is rejected, if it is.
+    fn check_conflicts(
+        &self,
+        sv: &SuperVersion,
+        check: &ConflictCheck,
+        written: &HashSet<&[u8]>,
+    ) -> Option<Error> {
+        #[cfg(test)]
+        let skip_same_group = self.skip_same_group_check.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let skip_same_group = false;
+        if !skip_same_group && check.keys.iter().any(|k| written.contains(k.as_slice())) {
+            return Some(Error::Conflict);
+        }
+        for key in &check.keys {
+            #[cfg(test)]
+            if self.fail_conflict_reads.load(Ordering::SeqCst) {
+                return Some(Error::from(std::io::Error::other(
+                    "injected conflict check read error",
+                )));
+            }
+            match self.newest_seq(sv, key) {
+                Ok(Some(seq)) if seq > check.snapshot => return Some(Error::Conflict),
+                Ok(_) => {}
+                Err(e) => return Some(e),
+            }
+        }
+        None
     }
 
     /// Gets the database ready for a leader's group, applying backpressure,
@@ -1273,8 +1462,6 @@ impl DbInner {
     ///
     /// `None` does not prove the key was never written: compaction drops a
     /// tombstone once no snapshot needs it.
-    // No caller outside tests until transaction conflict detection uses it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn newest_seq(&self, sv: &SuperVersion, key: &[u8]) -> Result<Option<SeqNo>> {
         for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
             if let Some((seq, _)) = mem.latest(key) {
@@ -1378,6 +1565,15 @@ impl Drop for CountDown<'_> {
     }
 }
 
+/// What a transactional write must check before it may commit.
+#[derive(Debug)]
+struct ConflictCheck {
+    /// The transaction's snapshot; registered until the check is over.
+    snapshot: SeqNo,
+    /// Keys written or read for update, sorted and without duplicates.
+    keys: Vec<Vec<u8>>,
+}
+
 /// A request in the write queue: a batch, or a flush.
 #[derive(Debug)]
 struct Writer {
@@ -1385,6 +1581,8 @@ struct Writer {
     /// the start for a flush.
     batch: Mutex<Option<WriteBatch>>,
     is_flush: bool,
+    /// Set for a transactional write: it commits only if this passes.
+    check: Option<ConflictCheck>,
     size: usize,
     durability: Durability,
     slot: Mutex<Slot>,
@@ -1397,9 +1595,17 @@ impl Writer {
             is_flush: batch.is_none(),
             size: batch.as_ref().map_or(0, WriteBatch::approximate_bytes),
             batch: Mutex::new(batch),
+            check: None,
             durability,
             slot: Mutex::new(Slot::Waiting),
             wake: Condvar::new(),
+        }
+    }
+
+    fn checked(batch: WriteBatch, durability: Durability, check: ConflictCheck) -> Writer {
+        Writer {
+            check: Some(check),
+            ..Writer::new(Some(batch), durability)
         }
     }
 
@@ -1440,6 +1646,10 @@ struct Group<'a> {
     members: Vec<Arc<Writer>>,
     /// Set once followers were handed inserts of their own.
     latch: Option<Arc<Latch>>,
+    /// Outcome of each member's conflict check, by position: `Some` holds
+    /// the error of a rejected member, which gets it instead of `result`.
+    /// Shorter than `members` (empty without checks); missing means accepted.
+    rejected: Vec<Option<Error>>,
     /// `None` until the commit returns; still `None` here means it panicked.
     result: Option<Result<()>>,
 }
@@ -1472,8 +1682,14 @@ impl Drop for Group<'_> {
         };
         // Only this leader can reach these writers: followers wait for
         // `Done` and the new front for `Leader`, and nobody else pops.
-        for m in &self.members[1..] {
-            m.set(Slot::Done(result.clone()));
+        for (i, m) in self.members.iter().enumerate().skip(1) {
+            // A rejected member's own error stands even if the leader
+            // panicked: nothing of it was written.
+            let own = match self.rejected.get(i) {
+                Some(Some(e)) => Err(e.clone()),
+                _ => result.clone(),
+            };
+            m.set(Slot::Done(own));
         }
         if let Some(next) = next {
             next.set(Slot::Leader);
@@ -1494,6 +1710,13 @@ fn create_dir_durably(fs: &dyn FileSystem, dir: &Path) -> Result<()> {
         fs.sync_dir(parent)?;
     }
     Ok(())
+}
+
+/// The user key a batch entry writes.
+fn entry_key<'a>(entry: &BatchEntry<'a>) -> &'a [u8] {
+    match *entry {
+        BatchEntry::Put { key, .. } | BatchEntry::Delete { key } => key,
+    }
 }
 
 /// Inserts a batch's entries; returns the last sequence number used.

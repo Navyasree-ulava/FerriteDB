@@ -98,6 +98,28 @@ the retention test and both race tests fail (the snapshots read the newer
 value or nothing); they are kept as `should_panic` tests so the controls run
 on every `cargo test`.
 
+`ferrite-lsm/src/conflict_tests.rs` tests conflict validation in the write
+queue, each test with concurrent memtable inserts on and off. Groups are
+formed with the gated WAL from `group_commit_tests.rs` (a plain write blocks
+in its sync while the members queue behind it one at a time). In one group,
+of two transactions from the same snapshot writing the same key the first
+wins and the second conflicts, while a plain write next to them commits; the
+group takes one sync and one WAL record holding only the accepted writes,
+numbered without a gap, and the rejected write is absent after a clean
+reopen and after a `MemFs` crash. A plain write earlier in the group rejects
+a transaction on its key; one later in the group does not. A rejected leader
+still commits its followers; a group of rejected members writes no record
+and uses no sequence number; a transaction that only read for update is
+validated but writes nothing. Across groups, a write (or delete) after the
+snapshot conflicts and one at or before it does not. A delete after the
+snapshot, compacted down to the bottom level, still conflicts. An injected
+read error fails only its member, without a background error, and a
+rejected member keeps its `Conflict` when its leader panics after
+validation. Negative controls (`should_panic`): the test-only flag
+`skip_same_group_check` makes both same-group tests miss their conflict,
+and `compaction_ignores_snapshots` lets compaction drop the tombstone so the
+bottom-level conflict is missed.
+
 Long-running randomized tests (crash loops, big proptest case counts) run
 behind `--ignored` or an environment variable so `cargo test` stays fast;
 CI runs them on a schedule.

@@ -39,6 +39,8 @@ mod background_tests;
 #[cfg(test)]
 mod concurrent_insert_tests;
 #[cfg(test)]
+mod conflict_tests;
+#[cfg(test)]
 mod db_tests;
 #[cfg(test)]
 mod group_commit_tests;
