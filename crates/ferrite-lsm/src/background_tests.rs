@@ -33,7 +33,7 @@ struct GateState {
 }
 
 #[derive(Debug, Default)]
-struct Gate {
+pub(crate) struct Gate {
     state: Mutex<GateState>,
     changed: Condvar,
 }
@@ -47,7 +47,7 @@ impl Gate {
         self.lock().sync_armed = true;
     }
 
-    fn arm_append(&self) {
+    pub(crate) fn arm_append(&self) {
         self.lock().append_armed = true;
     }
 
@@ -59,7 +59,7 @@ impl Gate {
         self.lock().appends
     }
 
-    fn wait_until_blocked(&self) {
+    pub(crate) fn wait_until_blocked(&self) {
         let st = self.lock();
         let (st, timeout) = self
             .changed
@@ -68,7 +68,7 @@ impl Gate {
         assert!(!timeout.timed_out() && st.blocked, "no table write blocked");
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.lock().blocked = false;
         self.changed.notify_all();
     }
@@ -112,7 +112,7 @@ impl Gate {
 
 /// A [`MemFs`] whose table files report to a [`Gate`].
 #[derive(Debug)]
-struct TableGateFs {
+pub(crate) struct TableGateFs {
     inner: Arc<MemFs>,
     gate: Arc<Gate>,
 }
@@ -186,7 +186,7 @@ impl FileSystem for TableGateFs {
 }
 
 /// A gated file system over a fresh `MemFs`.
-fn gated() -> (Arc<MemFs>, Arc<Gate>, Arc<TableGateFs>) {
+pub(crate) fn gated() -> (Arc<MemFs>, Arc<Gate>, Arc<TableGateFs>) {
     let mem = Arc::new(MemFs::new());
     let gate = Arc::new(Gate::default());
     let fs = Arc::new(TableGateFs {
@@ -196,11 +196,11 @@ fn gated() -> (Arc<MemFs>, Arc<Gate>, Arc<TableGateFs>) {
     (mem, gate, fs)
 }
 
-fn open(fs: &Arc<TableGateFs>, opts: Options) -> Db {
+pub(crate) fn open(fs: &Arc<TableGateFs>, opts: Options) -> Db {
     Db::open_with_fs(Arc::clone(fs) as Arc<dyn FileSystem>, DIR, opts).unwrap()
 }
 
-fn small(max_write_buffer_number: usize) -> Options {
+pub(crate) fn small(max_write_buffer_number: usize) -> Options {
     Options {
         write_buffer_size: 1024,
         max_write_buffer_number,
@@ -208,7 +208,7 @@ fn small(max_write_buffer_number: usize) -> Options {
     }
 }
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
@@ -509,7 +509,7 @@ fn shutdown_during_a_long_compaction_is_prompt() {
     }
 }
 
-fn triggers(compact: usize, slowdown: usize, stop: usize) -> Options {
+pub(crate) fn triggers(compact: usize, slowdown: usize, stop: usize) -> Options {
     Options {
         level0_file_compaction_trigger: compact,
         level0_slowdown_writes_trigger: slowdown,
@@ -520,10 +520,10 @@ fn triggers(compact: usize, slowdown: usize, stop: usize) -> Options {
 
 /// Keeps compactions paused until dropped. Dropped by a failing assertion
 /// too, so a writer blocked in a `thread::scope` cannot hang the test.
-struct Paused<'a>(&'a Db);
+pub(crate) struct Paused<'a>(&'a Db);
 
 impl<'a> Paused<'a> {
-    fn new(db: &'a Db) -> Self {
+    pub(crate) fn new(db: &'a Db) -> Self {
         db.inner.pause_compactions(true);
         Paused(db)
     }

@@ -17,6 +17,10 @@
 //!
 //! The check is sound (it never rejects a legal history) but not complete.
 //!
+//! Alongside the workload, snapshot readers check repeatable reads: each
+//! takes a snapshot, reads every key, lets the writers churn (sometimes
+//! forcing a flush), reads every key again and scans; all three must agree.
+//!
 //! Environment variables: `FERRITE_STRESS_SEED`, `FERRITE_STRESS_OPS`
 //! (operations per thread) and `FERRITE_STRESS_THREADS`. See `docs/TESTING.md`.
 
@@ -25,8 +29,8 @@ mod common;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{DIR, small_options};
 use ferritedb::{Db, Durability, FileSystem, MemFs, StdFs, WriteBatch};
@@ -572,27 +576,98 @@ fn scan(db: &Db, clock: &AtomicU64, lo: Vec<u8>, hi: Option<Vec<u8>>) -> Event {
     }
 }
 
+/// Snapshot readers running next to the workload.
+const SNAPSHOT_READERS: usize = 2;
+
+/// Repeatable reads: takes snapshots until `done` (at least two), and for
+/// each reads every key, lets the writers churn, reads every key again and
+/// scans. Returns the differences found.
+fn snapshot_reader(db: &Db, kind: Kind, cfg: &Cfg, done: &AtomicBool, r: usize) -> Vec<String> {
+    let (keys, pairs) = universe(kind, cfg.threads);
+    let mut rng = Rng::new(cfg.seed ^ (r as u64 + 1).wrapping_mul(0xA076_1D64_78BD_642F));
+    let mut problems = Vec::new();
+    let mut rounds = 0;
+    while (rounds < 2 || !done.load(Ordering::SeqCst)) && problems.len() < MAX_REPORTED {
+        rounds += 1;
+        let snap = db.snapshot();
+        let read_all = || -> BTreeMap<Vec<u8>, Vec<u8>> {
+            keys.iter()
+                .filter_map(|k| Some((k.clone(), snap.get(k).expect("snapshot get")?)))
+                .collect()
+        };
+        let first = read_all();
+        // Churn: the writers keep going; sometimes force a flush (and so
+        // compactions) while the snapshot is held.
+        if rng.below(16) == 0 {
+            db.flush().expect("flush");
+        } else {
+            std::thread::sleep(Duration::from_micros(rng.below(2000) as u64));
+        }
+        let second = read_all();
+        let scanned: Result<BTreeMap<_, _>, _> =
+            snap.scan::<&[u8]>(..).expect("snapshot scan").collect();
+        let scanned = scanned.expect("snapshot scan item");
+        let seq = snap.sequence();
+        if first != second {
+            problems.push(format!("snapshot {seq}: two reads of the keys differ"));
+        }
+        if first != scanned {
+            problems.push(format!("snapshot {seq}: the scan differs from the reads"));
+        }
+        for (k, v) in &first {
+            if let Err(msg) = decode(v) {
+                problems.push(format!("snapshot {seq}: key {k:?}: {msg}"));
+            }
+        }
+        for (a, b) in &pairs {
+            if first.get(a) != first.get(b) {
+                problems.push(format!("snapshot {seq}: pair {a:?} is torn"));
+            }
+        }
+        drop(snap);
+        // Gaps with no snapshot let compaction discard old versions again;
+        // otherwise every version is kept and the scans grow with history.
+        // Sleeping also leaves the CPU to the writers.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    problems
+}
+
 fn stress(db: Db, kind: Kind, name: &'static str) {
     let cfg = cfg();
     let _guard = SeedGuard(&cfg, name);
     let clock = AtomicU64::new(0);
-    let mut events: Vec<Event> = std::thread::scope(|s| {
+    let done = AtomicBool::new(false);
+    let (mut events, snapshot_problems): (Vec<Event>, Vec<String>) = std::thread::scope(|s| {
+        let readers: Vec<_> = (0..SNAPSHOT_READERS)
+            .map(|r| {
+                let (db, cfg, done) = (&db, &cfg, &done);
+                s.spawn(move || snapshot_reader(db, kind, cfg, done, r))
+            })
+            .collect();
         let handles: Vec<_> = (0..cfg.threads)
             .map(|t| {
                 let (db, clock, cfg) = (&db, &clock, &cfg);
                 s.spawn(move || run_thread(db, clock, kind, cfg, t))
             })
             .collect();
-        handles
+        let events = handles
             .into_iter()
             .flat_map(|h| h.join().expect("worker panicked"))
-            .collect()
+            .collect();
+        done.store(true, Ordering::SeqCst);
+        let problems = readers
+            .into_iter()
+            .flat_map(|h| h.join().expect("snapshot reader panicked"))
+            .collect();
+        (events, problems)
     });
     // Once everything has finished, the database must show the last values.
     events.push(scan(&db, &clock, Vec::new(), None));
 
     let (_, pairs) = universe(kind, cfg.threads);
-    let problems = check(&events, &pairs);
+    let mut problems = check(&events, &pairs);
+    problems.extend(snapshot_problems);
     assert!(
         problems.is_empty(),
         "{name} ({kind:?}): {} violation(s), seed {}:\n{}",

@@ -56,6 +56,14 @@ follower's insert before the leader's publish; a `should_panic` model that
 publishes without waiting shows the check can fail, and another checks that
 a failed follower keeps the group unpublished.
 
+The models in `snapshot.rs` check snapshot registration against compaction:
+a writer puts and flushes a second version of a key, a compactor (under the
+`state` mutex) computes the oldest readable number through the real
+`SnapshotList` and keeps what the merge rule keeps, and the main thread takes
+a snapshot, then loads the SuperVersion and must read the key's value at the
+snapshot's number. A `should_panic` model that loads the visible number
+before taking the list lock shows the check can fail.
+
 There is no loom model of the memtable switch and background flush
 handshake: it lives in `DbInner`, interleaved with file I/O on `std`
 primitives, and a model would check a copy rather than the engine's code.
@@ -70,6 +78,25 @@ a stalled writer and fails later writes; and shutdown cancels a long
 compaction within a bounded amount of work. Each of these was checked to
 fail when the corresponding protection is removed. The held write times out
 after 30 s, so a failing assertion cannot hang the test in `Db::drop`.
+
+`ferrite-lsm/src/snapshot_tests.rs` uses the same file system for snapshots:
+a snapshot taken while a compaction picked before it holds its first output
+write, and one taken before the pick, still read their version after the key
+is overwritten and the old versions are merged with the new one. A retention
+test holds two snapshots across overwrites and deletes of 300 keys while the
+data sinks to the bottom level, checks each snapshot's point reads and scan
+against its own model, then drops them, rewrites every key and checks the
+table bytes fall by more than half. A scan iterator keeps reading as of its
+snapshot after the snapshot is dropped and its versions are compacted away.
+A key overwritten 1,000 times under a snapshot, far past every level's limit,
+must not keep the compaction thread busy: the writer finishes,
+`wait_for_compactions` returns and the counters then stay still.
+
+Negative control: the test-only flag `compaction_ignores_snapshots` makes
+compaction use the visible number as if no snapshot existed. With it set,
+the retention test and both race tests fail (the snapshots read the newer
+value or nothing); they are kept as `should_panic` tests so the controls run
+on every `cargo test`.
 
 Long-running randomized tests (crash loops, big proptest case counts) run
 behind `--ignored` or an environment variable so `cargo test` stays fast;
@@ -94,7 +121,14 @@ checker then rejects any history that real-time order alone proves illegal:
 
 The workloads are single-writer registers, batch pairs, multi-writer unique
 values, and multi-writer values with deletes. A final scan after all threads
-finish is checked too. Negative controls feed the checker hand-made histories
+finish is checked too. Two snapshot readers run next to every workload and
+check repeatable reads: each takes a snapshot, reads every key, lets the
+writers churn (sleeping up to 2 ms, or forcing a flush one time in 16), reads
+every key again and scans; the two reads and the scan must be equal, every
+value must decode, and in the pairs workload the two keys of a pair must be
+equal. Readers sleep 5 ms between snapshots, which leaves the CPU to the
+writers and gives compaction gaps with no snapshot. Checked to fail when
+`Snapshot::get` reads at the current number instead of its own. Negative controls feed the checker hand-made histories
 (stale read, torn pair, future read, non-monotonic reads, missing key,
 unsorted scan) and assert that each is reported.
 

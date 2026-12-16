@@ -50,6 +50,35 @@ no separate undo store. The cost is that compaction must keep every version
 some live snapshot can see; the engine tracks the oldest live snapshot to
 bound this.
 
+`Db::snapshot()` returns a `Snapshot<'db>` (it borrows the `Db`, so it
+cannot outlive it) with `get`, `scan` and `sequence`. Cloning registers
+another snapshot at the same number, dropping releases it, and `Stats`
+reports `live_snapshots` and `oldest_snapshot`. Live snapshots are kept in a
+`SnapshotList` (`ferrite-lsm/src/snapshot.rs`), a mutex around a map from
+sequence number to count:
+
+* Taking a snapshot locks the list, loads the visible sequence number
+  **while holding the lock**, registers it and unlocks.
+* Right after picking a compaction, still under `state`, the compaction
+  thread locks the list and computes `min(oldest snapshot, visible number)`,
+  loading the visible number under the same lock. The merge keeps every
+  version newer than that and the newest one at or below it.
+
+Either the snapshot registered first and the compaction sees it, or the
+compaction loaded `V` first and the snapshot's later load, ordered after it
+by the lock, returns a number `s >= V`; the newest version at or below `s` is
+then newer than `V` (kept) or the newest at or below `V` (kept). Loading the
+number before taking the lock would let a compaction slip in between and
+discard the snapshot's version; a loom model and a `should_panic` control
+check both orders. The list lock is a leaf (order: `state`, then the list);
+taking or dropping a snapshot never takes `state`.
+
+A read at a snapshot fixes its sequence number first and loads the
+SuperVersion at each read, the reverse of the order an ordinary read needs.
+That is safe only because the number is registered. A scan iterator holds its
+own SuperVersion (immutable memtables and files that stay on disk while it is
+held), so it stays correct after its `Snapshot` is dropped.
+
 Atomic multi-key writes (`WriteBatch`) take a contiguous range of sequence
 numbers and are published together, by advancing the visible sequence number
 once the whole batch is in the memtable. Optimistic transactions (Phase 4)
@@ -161,12 +190,17 @@ level Ln (n ≥ 1) is a sorted run of non-overlapping tables with a size target
 10× the previous level. When a level exceeds its target, a table is merged
 into the overlapping tables of the next level.
 
-A merge is given the oldest sequence number that may still be read (today,
-the number visible when the compaction was picked). It keeps every version
+A merge is given the oldest sequence number that may still be read: the
+oldest live snapshot, or the visible number if that is older, computed right
+after the pick (see [MVCC and snapshots](#mvcc-and-snapshots)). It keeps every version
 newer than that and the newest version at or below it; a tombstone that would
 be that newest version is dropped once no deeper level can hold what it hides.
 All versions of a key go to the same output file, so a key with many retained
-versions can push a file past the target size. Files replaced by a
+versions can push a file past the target size, and even past its level's
+limit. That cannot make compaction spin: every compaction moves its inputs
+one level down and the bottom level is never picked, so with no new writes
+the work runs out, and `wait_for_compactions` returns (a test holds a
+snapshot under 1,000 overwrites of one key). Files replaced by a
 compaction stay on disk until no reader holds a version that lists them.
 
 `Db::stats` reports bytes written and compacted per level, because cutting
@@ -206,6 +240,7 @@ loss under exactly those rules, which is how recovery is tested.
 | WAL (`log` lock) | n/a | one leader per write group |
 | memtables, versions, pending outputs (`state` lock) | n/a | leader at a switch; background threads, released during I/O |
 | block cache | sharded locks | sharded locks |
+| snapshot list | n/a | leaf mutex: taking or dropping a snapshot; compaction after a pick |
 | flush / compaction | n/a | one `ferrite-flush` and one `ferrite-compact` thread |
 
 A **SuperVersion** is what a read needs: the active memtable, the immutable
@@ -301,7 +336,8 @@ trigger (and at least 1), so L0 at the stop trigger is work for the compaction
 thread. Neither thread needs the `log` lock the leader holds.
 
 Lock order: the write queue is a leaf; otherwise `log`, then `state`, then
-leaf locks (table cache, block cache shards, the file system's own). Nothing
+leaf locks (the snapshot list, table cache, block cache shards, the file
+system's own). Nothing
 takes `log` while holding `state`; a leader waiting for room holds `log` and
 waits on `state`'s condition variable, which is safe because the background
 threads never take `log`.

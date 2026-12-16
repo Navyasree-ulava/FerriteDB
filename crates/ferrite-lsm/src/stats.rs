@@ -45,6 +45,11 @@ pub struct Stats {
     /// or (writes only) for compaction to bring L0 below the stop trigger.
     /// Counted when the wait begins.
     pub stops: u64,
+    /// Snapshots alive now (clones count separately).
+    pub live_snapshots: usize,
+    /// Sequence number of the oldest live snapshot. Compaction keeps every
+    /// version a read at it can see.
+    pub oldest_snapshot: Option<u64>,
 }
 
 impl Stats {
@@ -101,7 +106,9 @@ pub(crate) fn add(counter: &AtomicU64, n: u64) {
 }
 
 impl Counters {
-    pub(crate) fn snapshot(&self, version: &Version) -> Stats {
+    /// The counters, with sizes from `version` and the live snapshots'
+    /// count and oldest sequence number.
+    pub(crate) fn snapshot(&self, version: &Version, snapshots: (usize, Option<u64>)) -> Stats {
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         Stats {
             levels: std::array::from_fn(|i| {
@@ -122,6 +129,8 @@ impl Counters {
             stall_micros: load(&self.stall_micros),
             slowdowns: load(&self.slowdowns),
             stops: load(&self.stops),
+            live_snapshots: snapshots.0,
+            oldest_snapshot: snapshots.1,
         }
     }
 }

@@ -28,6 +28,12 @@
 //! discarded while the newer one is invisible to it: the key seems absent.
 //! The loom models below check both orders.
 //!
+//! Reads at a snapshot do use the reverse order: they fix the number when
+//! the snapshot is taken and load a SuperVersion at each read. That is safe
+//! only because the number is registered in the snapshot list, under the
+//! same lock as it is loaded, so no compaction discards what it can see; see
+//! [`crate::snapshot`], which has its own loom models.
+//!
 //! # Guards and file deletion
 //!
 //! [`Published::load`] returns an `arc_swap::Guard`, which usually keeps the
@@ -145,6 +151,19 @@ impl<T> Published<T> {
         let current = self.current.load_full();
         let seq = self.visible_seq.load(Ordering::Acquire);
         (current, seq)
+    }
+
+    /// The SuperVersion alone, for a read at a registered snapshot, whose
+    /// sequence number was fixed *before* this load (see
+    /// [`crate::snapshot`]). Without a registration that order is wrong: see
+    /// the module docs.
+    pub(crate) fn current(&self) -> Guard<T> {
+        self.current.load()
+    }
+
+    /// Like [`current`](Self::current), but returns an owned `Arc`.
+    pub(crate) fn current_full(&self) -> Arc<T> {
+        self.current.load_full()
     }
 
     /// Makes writes up to `seq` visible. Call after they are in the

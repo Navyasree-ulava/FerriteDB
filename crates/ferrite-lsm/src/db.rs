@@ -71,7 +71,10 @@
 //! * Lock order: `queue` is a leaf, never held while taking another lock
 //!   (other than a queued writer's own slot) or doing I/O, and never taken
 //!   while holding `log` or `state`. Otherwise `log`, then `state`, then
-//!   leaf locks (table cache, block cache shards, the file system's own).
+//!   leaf locks (the snapshot list, table cache, block cache shards, the file
+//!   system's own). Taking or dropping a snapshot takes only the snapshot
+//!   list; the compaction thread takes it under `state` right after picking
+//!   (see [`crate::snapshot`]).
 //!   Only a leader takes `log`; nothing takes `log` while holding `state`. A
 //!   stalled leader waits on `done_cv` holding `log`, which is safe because
 //!   the background threads never need it.
@@ -80,6 +83,8 @@
 //!   pointer, then the visible sequence number. The order, and the invariant
 //!   writers keep so that it is enough, are explained in
 //!   [`crate::super_version`]. Every SuperVersion is installed under `state`.
+//!   Reads at a [`Snapshot`] use the opposite order, which their
+//!   registration makes safe (see [`crate::snapshot`]).
 //! * A group's inserts all happen before the leader stores the visible
 //!   sequence number with `Release` (the latch's `Release` decrement and
 //!   `Acquire` wait order followers' inserts); a memtable is frozen only
@@ -106,6 +111,7 @@ use crate::compaction::{self, CompactPointers, Compaction, Outputs};
 use crate::filename::{FileKind, LOCK};
 use crate::latch::Latch;
 use crate::options::{Durability, Options};
+use crate::snapshot::{Snapshot, SnapshotList};
 use crate::stats::{Counters, Stats, add};
 use crate::super_version::{Guard, Published, SuperVersion};
 use crate::table_cache::TableCache;
@@ -193,8 +199,13 @@ pub(crate) struct DbInner {
     /// by a running compaction.
     shutting_down: AtomicBool,
     read: Published<SuperVersion>,
+    /// Live snapshots; a leaf lock, taken under `state` by compaction.
+    pub(crate) snapshots: SnapshotList,
     pub(crate) tables: Arc<TableCache>,
     counters: Counters,
+    /// Test hook: compaction discards versions as if no snapshot existed.
+    #[cfg(test)]
+    pub(crate) compaction_ignores_snapshots: AtomicBool,
     /// Test hook: followers panic half-way through a concurrent insert.
     #[cfg(test)]
     pub(crate) panic_in_follower_insert: AtomicBool,
@@ -318,6 +329,7 @@ impl Db {
         };
         let inner = Arc::new(DbInner {
             read: Published::new(Arc::new(sv), last_seq.get()),
+            snapshots: SnapshotList::new(),
             queue: Mutex::new(VecDeque::new()),
             log: Mutex::new(LogState {
                 wal,
@@ -350,6 +362,8 @@ impl Db {
             panic_in_follower_insert: Default::default(),
             #[cfg(test)]
             concurrent_groups: Default::default(),
+            #[cfg(test)]
+            compaction_ignores_snapshots: AtomicBool::new(false),
         });
         inner.delete_obsolete_files()?;
 
@@ -421,10 +435,26 @@ impl Db {
         self.inner.get(key.as_ref())
     }
 
+    /// Takes a snapshot of everything written so far. Reads through it
+    /// ignore later writes, and compaction keeps what it can see until it is
+    /// dropped.
+    pub fn snapshot(&self) -> Snapshot<'_> {
+        let inner = &self.inner;
+        // The number is loaded under the list lock: see `crate::snapshot`.
+        let seq = inner.snapshots.acquire(|| inner.read.visible_seq());
+        Snapshot::new(
+            self,
+            SeqNo::new(seq).expect("the visible number came from a SeqNo"),
+        )
+    }
+
     /// Sizes and activity per level since the database was opened.
     pub fn stats(&self) -> Stats {
         let inner = &self.inner;
-        inner.counters.snapshot(&inner.super_version().0.version)
+        let snapshots = inner.snapshots.summary();
+        inner
+            .counters
+            .snapshot(&inner.super_version().0.version, snapshots)
     }
 
     /// Block cache lookups that hit and that missed (diagnostics and tests).
@@ -571,6 +601,32 @@ impl DbInner {
     pub(crate) fn super_version_full(&self) -> (Arc<SuperVersion>, SeqNo) {
         let (sv, seq) = self.read.load_full();
         (sv, SeqNo::new(seq).expect("valid seqno"))
+    }
+
+    /// The current SuperVersion alone, for a read at a registered snapshot.
+    pub(crate) fn current_super_version(&self) -> Guard<SuperVersion> {
+        self.read.current()
+    }
+
+    /// Like [`current_super_version`](Self::current_super_version), for
+    /// iterators.
+    pub(crate) fn current_super_version_full(&self) -> Arc<SuperVersion> {
+        self.read.current_full()
+    }
+
+    /// The oldest sequence number a read may still use, for a compaction
+    /// just picked. Called under `state`; takes the snapshot list.
+    fn smallest_snapshot(&self) -> SeqNo {
+        let visible = || self.read.visible_seq();
+        #[cfg(test)]
+        let seq = if self.compaction_ignores_snapshots.load(Ordering::Relaxed) {
+            visible()
+        } else {
+            self.snapshots.smallest(visible)
+        };
+        #[cfg(not(test))]
+        let seq = self.snapshots.smallest(visible);
+        SeqNo::new(seq).expect("the visible number came from a SeqNo")
     }
 
     /// Installs a SuperVersion built from `st`. Called with `state` held, so
@@ -1016,10 +1072,9 @@ impl DbInner {
                     let picked =
                         compaction::pick(&st.versions.current(), &self.opts, &st.compact_pointers);
                     if let Some(mut c) = picked {
-                        // There are no snapshots yet, and a new read starts
-                        // at or after the visible number.
-                        c.smallest_snapshot = SeqNo::new(self.read.visible_seq())
-                            .expect("the visible number came from a SeqNo");
+                        // Right after the pick, under `state` and then the
+                        // snapshot list: see `crate::snapshot`.
+                        c.smallest_snapshot = self.smallest_snapshot();
                         break c;
                     }
                 }
@@ -1157,6 +1212,18 @@ impl DbInner {
         // A guard, not an `Arc` clone: see "Guards and file deletion" in
         // `super_version`.
         let (sv, seq) = self.super_version();
+        self.get_at(&sv, seq, key)
+    }
+
+    /// Reads `key` from `sv` as of `seq`. Either `sv` was loaded before
+    /// `seq` (see [`crate::super_version`]), or `seq` belongs to a registered
+    /// snapshot (see [`crate::snapshot`]).
+    pub(crate) fn get_at(
+        &self,
+        sv: &SuperVersion,
+        seq: SeqNo,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
         add(&self.counters.gets, 1);
         for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
             match mem.get(key, seq) {

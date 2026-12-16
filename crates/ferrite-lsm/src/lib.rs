@@ -13,8 +13,9 @@
 //!   reads never take a lock; group commit; one background flush thread and
 //!   one background compaction thread (see the `db` module docs for the
 //!   locking and shutdown rules); write stalls still to come.
-//! * **Phase 4:** snapshots that pin a sequence number and keep the versions
-//!   they can see alive through compaction.
+//! * **Phase 4 (in progress):** snapshots ([`Snapshot`]) that pin a
+//!   sequence number and keep the versions they can see alive through
+//!   compaction (see the `snapshot` module docs); transactions to come.
 
 pub mod batch;
 mod compaction;
@@ -26,6 +27,7 @@ mod level_iter;
 mod merge;
 mod options;
 mod scan;
+mod snapshot;
 mod stats;
 mod super_version;
 mod table_cache;
@@ -40,11 +42,14 @@ mod concurrent_insert_tests;
 mod db_tests;
 #[cfg(test)]
 mod group_commit_tests;
+#[cfg(test)]
+mod snapshot_tests;
 
 pub use batch::{BatchEntry, WriteBatch};
 pub use db::Db;
 pub use db_iter::DbIterator;
 pub use options::{Durability, Options, RecoveryMode};
+pub use snapshot::Snapshot;
 pub use stats::{LevelStats, Stats};
 
 /// Number of levels in the tree (L0 through L6).
