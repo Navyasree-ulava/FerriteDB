@@ -16,7 +16,9 @@ use crate::workload::Workload;
 
 /// Bumped whenever a field changes meaning, so old result files are not
 /// silently compared with new ones.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 added `threads`; version 1 runs were all single-threaded.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Everything measured in one run.
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +43,8 @@ pub struct Report {
     pub durability: Durability,
     /// Seed of the operation generator.
     pub seed: u64,
+    /// Client threads issuing the timed operations.
+    pub threads: usize,
     /// Untimed preload duration, if the workload preloads.
     pub load_secs: Option<f64>,
     /// Wall-clock duration of the timed phase.
@@ -145,11 +149,12 @@ impl Report {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "{} / {:?}  keys={} ops={} value={}B durability={:?} seed={}",
+            "{} / {:?}  keys={} ops={} threads={} value={}B durability={:?} seed={}",
             self.engine,
             self.workload,
             self.num_keys,
             self.ops,
+            self.threads,
             self.value_size,
             self.durability,
             self.seed

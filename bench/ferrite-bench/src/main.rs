@@ -42,6 +42,10 @@ struct Cli {
     #[arg(long, default_value_t = 42)]
     seed: u64,
 
+    /// Client threads for the timed phase. Operations are split evenly.
+    #[arg(long, default_value_t = 1)]
+    threads: usize,
+
     /// Maximum keys per scan.
     #[arg(long, default_value_t = 100)]
     scan_len: usize,
@@ -82,6 +86,7 @@ fn main() -> BenchResult<()> {
         value_size: cli.value_size,
         durability: cli.durability,
         seed: cli.seed,
+        threads: cli.threads,
         scan_len: cli.scan_len,
         data_root: cli.data_dir,
         keep_data: cli.keep_data,

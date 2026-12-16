@@ -60,6 +60,34 @@ dependency upgrades.
 Preloading uses each engine's fastest bulk path (big batches, no per-write
 sync) and ends durable; it is timed separately and not part of throughput.
 
+### Client threads
+
+`--threads N` (default 1) issues the timed operations from `N` threads against
+one open engine. Preload is always single-threaded. Every compiled-in adapter
+accepts any `N`; how much runs in parallel is up to the engine (LMDB and redb,
+for example, allow one write transaction at a time).
+
+* `--ops` is the total across threads (`num_keys` for `fillseq`), split as
+  evenly as possible. The clock runs from the moment the threads are released
+  together until the last one finishes.
+* Each thread draws operations and values from its own stream, derived from
+  `--seed`, the thread index and `N`. With one thread the sequence is the same
+  as in schema 1, which had no threads. With more, the operations each thread
+  issues are reproducible but their interleaving is not.
+* New keys are strided by `N`: in `fillseq`, thread `t` writes `t`, `t + N`,
+  `t + 2N`, ... (so keys are ascending per thread, not globally), and `ycsb-d`
+  and `ycsb-e` inserts are disjoint across threads.
+* In `ycsb-d`, "latest" covers the preloaded keys and the reading thread's own
+  inserts. Another thread's insert may not have happened yet, so it is never
+  read, and all reads hit. This differs from YCSB, where clients share one
+  insert counter.
+* `ycsb-f` read-modify-write is a `get` followed by a `put` and is **not
+  atomic**: another thread can write the key in between. It measures the cost
+  of the two calls, not a transaction.
+* Latency is per operation as seen by its thread, merged over all threads, so
+  it includes time spent waiting for other clients. Only compare runs with the
+  same thread count, unless thread scaling is the thing being measured.
+
 ## Durability: compare like with like
 
 The most common way engine comparisons mislead is comparing a synced engine
@@ -81,7 +109,7 @@ be labeled as such.
 
 ## Metrics
 
-* **Throughput:** timed operations ÷ wall-clock time of the timed phase. The
+* **Throughput:** timed operations (all threads) ÷ wall-clock time of the timed phase. The
   final flush is reported separately.
 * **Latency:** every operation is timed with `Instant` and recorded in an
   HdrHistogram (1 ns to 1 h, 3 significant digits); reported per operation
@@ -133,4 +161,5 @@ be labeled as such.
 `YYYY-MM-DD-<platform>-<storage>.jsonl`, plus a short `.md` describing the
 machine (CPU, RAM, disk model, kernel, file system). The schema is
 `ferrite_bench::report::Report`; `schema_version` changes whenever a field
-changes meaning.
+changes meaning. Version 2 added `threads`; `bench/summarize.py` reads both and
+treats version 1 reports as single-threaded.

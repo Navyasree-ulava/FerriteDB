@@ -33,6 +33,13 @@ impl LatencyRecorder {
             .saturating_record(nanos.clamp(1, MAX_TRACKABLE_NS));
     }
 
+    /// Adds the samples of `other`, such as another thread's recorder.
+    pub fn merge(&mut self, other: &LatencyRecorder) {
+        self.hist
+            .add(&other.hist)
+            .expect("all recorders have the same bounds");
+    }
+
     /// Summary statistics, or `None` if nothing was recorded.
     pub fn summary(&self) -> Option<LatencySummary> {
         if self.hist.is_empty() {

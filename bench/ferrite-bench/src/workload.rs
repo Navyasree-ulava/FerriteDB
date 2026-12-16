@@ -135,10 +135,25 @@ pub struct OpGenerator {
     num_keys: u64,
     scan_len: usize,
     zipf: Option<Zipfian>,
-    /// Next id to insert (YCSB D/E append new keys after the preloaded ones).
-    next_insert: u64,
+    /// This generator's index, in `0..threads`.
+    thread: u64,
+    /// Number of generators sharing the workload. New keys are strided by
+    /// this, so no two generators insert the same id.
+    threads: u64,
+    /// Keys this generator has inserted (YCSB D/E).
+    inserted: u64,
     /// Position for `Fillseq`.
     seq: u64,
+}
+
+/// Seed for one thread's random stream. Thread 0 uses `seed` itself, so a
+/// single-threaded run keeps the sequence it has always had.
+pub fn thread_seed(seed: u64, thread: usize, threads: usize) -> u64 {
+    if thread == 0 {
+        seed
+    } else {
+        seed ^ fnv1a64(fnv1a64(thread as u64) ^ threads as u64)
+    }
 }
 
 impl OpGenerator {
@@ -161,7 +176,29 @@ impl OpGenerator {
             num_keys,
             scan_len: scan_len.max(1),
             zipf,
-            next_insert: num_keys,
+            thread: 0,
+            threads: 1,
+            inserted: 0,
+            seq: 0,
+        }
+    }
+
+    /// The generator for thread `thread` of `threads`, derived from a
+    /// generator made by [`new`](Self::new) with the run's `seed`. The
+    /// Zipfian is cloned, because building one is O(num_keys).
+    ///
+    /// Thread 0 of 1 produces exactly the sequence of `self`.
+    pub fn for_thread(&self, seed: u64, thread: usize, threads: usize) -> Self {
+        assert!(thread < threads);
+        OpGenerator {
+            workload: self.workload,
+            rng: Rng::new(thread_seed(seed, thread, threads)),
+            num_keys: self.num_keys,
+            scan_len: self.scan_len,
+            zipf: self.zipf.clone(),
+            thread: thread as u64,
+            threads: threads as u64,
+            inserted: 0,
             seq: 0,
         }
     }
@@ -177,13 +214,27 @@ impl OpGenerator {
     }
 
     /// YCSB "latest" distribution: Zipfian over recency, newest most popular.
+    ///
+    /// Recency is over the preloaded keys plus this generator's own inserts.
+    /// Other threads' inserts may not have happened yet, so they are never
+    /// read and every read hits.
     fn latest_key(&mut self) -> u64 {
         let zipf = self
             .zipf
             .as_ref()
             .expect("zipf configured for YCSB workloads");
         let back = zipf.next(&mut self.rng);
-        (self.next_insert - 1).saturating_sub(back)
+        let index = (self.num_keys + self.inserted - 1).saturating_sub(back);
+        if index < self.num_keys {
+            index
+        } else {
+            self.inserted_id(index - self.num_keys)
+        }
+    }
+
+    /// Id of this generator's `i`-th insert.
+    fn inserted_id(&self, i: u64) -> u64 {
+        self.num_keys + self.thread + i * self.threads
     }
 
     fn uniform_key(&mut self) -> u64 {
@@ -191,8 +242,8 @@ impl OpGenerator {
     }
 
     fn insert_key(&mut self) -> u64 {
-        let id = self.next_insert;
-        self.next_insert += 1;
+        let id = self.inserted_id(self.inserted);
+        self.inserted += 1;
         id
     }
 
@@ -201,7 +252,7 @@ impl OpGenerator {
         let roll = self.rng.below(100);
         match self.workload {
             Workload::Fillseq => {
-                let id = self.seq;
+                let id = self.thread + self.seq * self.threads;
                 self.seq += 1;
                 Op::Write(id)
             }
@@ -272,11 +323,62 @@ mod tests {
         let mut g = OpGenerator::new(Workload::YcsbD, 10_000, 100, 5);
         for _ in 0..1000 {
             match g.next_op() {
-                Op::Read(id) => assert!(id < g.next_insert),
+                Op::Read(id) => assert!(id < 10_000 + g.inserted),
                 Op::Write(id) => assert!(id >= 10_000),
                 other => panic!("unexpected {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn thread_zero_of_one_matches_the_plain_generator() {
+        let base = OpGenerator::new(Workload::YcsbD, 10_000, 100, 9);
+        let mut split = base.for_thread(9, 0, 1);
+        let mut plain = base;
+        for _ in 0..10_000 {
+            assert_eq!(split.next_op(), plain.next_op());
+        }
+    }
+
+    #[test]
+    fn inserts_are_disjoint_and_latest_reads_exist() {
+        for w in [Workload::YcsbD, Workload::YcsbE] {
+            let base = OpGenerator::new(w, 1_000, 10, 3);
+            let mut all = std::collections::HashSet::new();
+            for t in 0..4 {
+                let mut g = base.for_thread(3, t, 4);
+                let mut own = std::collections::HashSet::new();
+                for _ in 0..20_000 {
+                    match g.next_op() {
+                        Op::Write(id) => {
+                            assert!(id >= 1_000 && all.insert(id), "{w:?}: {id}");
+                            own.insert(id);
+                        }
+                        Op::Read(id) => assert!(id < 1_000 || own.contains(&id), "{id}"),
+                        Op::Scan { start, .. } => assert!(start < 1_000),
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+                assert!(!own.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fillseq_threads_cover_every_key_once() {
+        let base = OpGenerator::new(Workload::Fillseq, 103, 1, 0);
+        let mut ids = Vec::new();
+        for t in 0..4usize {
+            let mut g = base.for_thread(0, t, 4);
+            for _ in 0..(103 / 4 + usize::from(t < 103 % 4)) {
+                match g.next_op() {
+                    Op::Write(id) => ids.push(id),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..103).collect::<Vec<_>>());
     }
 
     #[test]

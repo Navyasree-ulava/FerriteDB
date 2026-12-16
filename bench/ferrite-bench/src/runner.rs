@@ -1,14 +1,16 @@
 //! Executes one benchmark run: open, preload, time the workload, measure.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::engines::{self, KvEngine};
 use crate::metrics::{self, LatencyRecorder};
 use crate::report::{EnvInfo, Report, SCHEMA_VERSION};
 use crate::rng::Rng;
-use crate::workload::{KEY_SIZE, Op, OpGenerator, Workload, make_key};
+use crate::workload::{KEY_SIZE, Op, OpGenerator, Workload, make_key, thread_seed};
 use crate::{BenchResult, Durability};
 
 /// Parameters of one run.
@@ -28,6 +30,8 @@ pub struct RunConfig {
     pub durability: Durability,
     /// Seed for the operation generator and value bytes.
     pub seed: u64,
+    /// Client threads for the timed phase. Preload is always single-threaded.
+    pub threads: usize,
     /// Maximum scan length.
     pub scan_len: usize,
     /// Parent directory for the run's data directory. Should be on the disk
@@ -67,17 +71,115 @@ struct Recorders {
     rmw: LatencyRecorder,
 }
 
+/// What one thread measured; merged across threads after the timed phase.
+#[derive(Default)]
+struct Totals {
+    rec: Recorders,
+    reads_found: u64,
+    reads_total: u64,
+    user_bytes: u64,
+}
+
+impl Totals {
+    fn merge(&mut self, other: &Totals) {
+        self.rec.read.merge(&other.rec.read);
+        self.rec.write.merge(&other.rec.write);
+        self.rec.scan.merge(&other.rec.scan);
+        self.rec.rmw.merge(&other.rec.rmw);
+        self.reads_found += other.reads_found;
+        self.reads_total += other.reads_total;
+        self.user_bytes += other.user_bytes;
+    }
+}
+
+/// One client thread's share of the timed phase.
+struct Client {
+    ops: u64,
+    generator: OpGenerator,
+    value_rng: Rng,
+    totals: Totals,
+}
+
+impl Client {
+    /// Issues this thread's operations, stopping early if another thread failed.
+    fn run(
+        &mut self,
+        engine: &dyn KvEngine,
+        values: &ValuePool,
+        failed: &AtomicBool,
+    ) -> BenchResult<()> {
+        // Counters live on this thread's stack while it runs, so threads do
+        // not write to neighbouring `Client`s in the shared Vec.
+        let mut t = std::mem::take(&mut self.totals);
+        let mut key = [0u8; KEY_SIZE];
+        for _ in 0..self.ops {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            match self.generator.next_op() {
+                Op::Read(id) => {
+                    make_key(id, &mut key);
+                    let start = Instant::now();
+                    let found = engine.get(&key)?.is_some();
+                    t.rec.read.record(start.elapsed().as_nanos() as u64);
+                    t.reads_total += 1;
+                    t.reads_found += u64::from(found);
+                }
+                Op::Write(id) => {
+                    make_key(id, &mut key);
+                    let value = values.get(&mut self.value_rng);
+                    let start = Instant::now();
+                    engine.put(&key, value)?;
+                    t.rec.write.record(start.elapsed().as_nanos() as u64);
+                    t.user_bytes += (KEY_SIZE + value.len()) as u64;
+                }
+                Op::Scan { start: from, len } => {
+                    make_key(from, &mut key);
+                    let start = Instant::now();
+                    std::hint::black_box(engine.scan(&key, len)?);
+                    t.rec.scan.record(start.elapsed().as_nanos() as u64);
+                }
+                // Not atomic: another thread may write the key between the
+                // read and the write.
+                Op::ReadModifyWrite(id) => {
+                    make_key(id, &mut key);
+                    let value = values.get(&mut self.value_rng);
+                    let start = Instant::now();
+                    let found = engine.get(&key)?.is_some();
+                    engine.put(&key, value)?;
+                    t.rec.rmw.record(start.elapsed().as_nanos() as u64);
+                    t.reads_total += 1;
+                    t.reads_found += u64::from(found);
+                    t.user_bytes += (KEY_SIZE + value.len()) as u64;
+                }
+            }
+        }
+        self.totals = t;
+        Ok(())
+    }
+}
+
 /// Runs one benchmark and returns its report.
 pub fn run(cfg: &RunConfig) -> BenchResult<Report> {
+    run_with(cfg, |dir| engines::open(&cfg.engine, dir, cfg.durability))
+}
+
+fn run_with(
+    cfg: &RunConfig,
+    open: impl FnOnce(&Path) -> BenchResult<Box<dyn KvEngine>>,
+) -> BenchResult<Report> {
     if cfg.num_keys == 0 {
         return Err("num_keys must be > 0".into());
+    }
+    if cfg.threads == 0 {
+        return Err("threads must be > 0".into());
     }
     std::fs::create_dir_all(&cfg.data_root)?;
     let dir = tempfile::Builder::new()
         .prefix(&format!("{}-{:?}-", cfg.engine, cfg.workload))
         .tempdir_in(&cfg.data_root)?;
 
-    let engine: Box<dyn KvEngine> = engines::open(&cfg.engine, dir.path(), cfg.durability)?;
+    let engine: Box<dyn KvEngine> = open(dir.path())?;
     let values = ValuePool::new(cfg.value_size, cfg.seed);
     let mut value_rng = Rng::new(cfg.seed.wrapping_add(1));
 
@@ -99,52 +201,68 @@ pub fn run(cfg: &RunConfig) -> BenchResult<Report> {
     } else {
         cfg.ops
     };
-    let mut generator = OpGenerator::new(cfg.workload, cfg.num_keys, cfg.scan_len, cfg.seed);
-    let mut rec = Recorders::default();
-    let (mut reads_found, mut reads_total, mut user_bytes) = (0u64, 0u64, 0u64);
-    let mut key = [0u8; KEY_SIZE];
+    let generator = OpGenerator::new(cfg.workload, cfg.num_keys, cfg.scan_len, cfg.seed);
+    let threads = cfg.threads;
+    let mut clients: Vec<Client> = (0..threads)
+        .map(|t| Client {
+            ops: ops / threads as u64 + u64::from((t as u64) < ops % threads as u64),
+            generator: generator.for_thread(cfg.seed, t, threads),
+            // Thread 0 continues the stream the preload drew from.
+            value_rng: if t == 0 {
+                value_rng.clone()
+            } else {
+                Rng::new(thread_seed(cfg.seed.wrapping_add(1), t, threads))
+            },
+            totals: Totals::default(),
+        })
+        .collect();
 
     let io_before = metrics::io_write_bytes();
-    let start = Instant::now();
-    for _ in 0..ops {
-        let op = generator.next_op();
-        match op {
-            Op::Read(id) => {
-                make_key(id, &mut key);
-                let t = Instant::now();
-                let found = engine.get(&key)?.is_some();
-                rec.read.record(t.elapsed().as_nanos() as u64);
-                reads_total += 1;
-                reads_found += u64::from(found);
-            }
-            Op::Write(id) => {
-                make_key(id, &mut key);
-                let value = values.get(&mut value_rng);
-                let t = Instant::now();
-                engine.put(&key, value)?;
-                rec.write.record(t.elapsed().as_nanos() as u64);
-                user_bytes += (KEY_SIZE + value.len()) as u64;
-            }
-            Op::Scan { start, len } => {
-                make_key(start, &mut key);
-                let t = Instant::now();
-                std::hint::black_box(engine.scan(&key, len)?);
-                rec.scan.record(t.elapsed().as_nanos() as u64);
-            }
-            Op::ReadModifyWrite(id) => {
-                make_key(id, &mut key);
-                let value = values.get(&mut value_rng);
-                let t = Instant::now();
-                let found = engine.get(&key)?.is_some();
-                engine.put(&key, value)?;
-                rec.rmw.record(t.elapsed().as_nanos() as u64);
-                reads_total += 1;
-                reads_found += u64::from(found);
-                user_bytes += (KEY_SIZE + value.len()) as u64;
-            }
+    let barrier = Barrier::new(threads);
+    let failed = AtomicBool::new(false);
+    let timed = |client: &mut Client| -> BenchResult<(Instant, Instant)> {
+        barrier.wait();
+        let start = Instant::now();
+        let result = client.run(engine.as_ref(), &values, &failed);
+        let end = Instant::now();
+        if result.is_err() {
+            failed.store(true, Ordering::Relaxed);
         }
+        result.map(|()| (start, end))
+    };
+    let spans = std::thread::scope(|scope| {
+        let (first, rest) = clients.split_first_mut().expect("threads > 0");
+        let handles: Vec<_> = rest
+            .iter_mut()
+            .map(|client| scope.spawn(|| timed(client)))
+            .collect();
+        // Thread 0 is the calling thread, so one thread spawns nothing.
+        let mut spans = vec![timed(first)];
+        for handle in handles {
+            spans.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        spans.into_iter().collect::<BenchResult<Vec<_>>>()
+    })?;
+    // From the barrier release (the first thread out of it) until the last
+    // thread finishes.
+    let released = spans.iter().map(|s| s.0).min().expect("threads > 0");
+    let finished = spans.iter().map(|s| s.1).max().expect("threads > 0");
+    let elapsed = finished.duration_since(released).as_secs_f64();
+
+    let mut totals = Totals::default();
+    for client in &clients {
+        totals.merge(&client.totals);
     }
-    let elapsed = start.elapsed().as_secs_f64();
+    let Totals {
+        rec,
+        reads_found,
+        reads_total,
+        user_bytes,
+    } = totals;
 
     let flush_start = Instant::now();
     engine.flush()?;
@@ -193,6 +311,7 @@ pub fn run(cfg: &RunConfig) -> BenchResult<Report> {
         scan_len: cfg.scan_len,
         durability: cfg.durability,
         seed: cfg.seed,
+        threads: cfg.threads,
         load_secs,
         elapsed_secs: elapsed,
         throughput_ops_per_sec: if elapsed > 0.0 {
@@ -226,6 +345,7 @@ mod tests {
             value_size: 32,
             durability: Durability::Buffered,
             seed: 7,
+            threads: 1,
             scan_len: 10,
             data_root: std::env::temp_dir().join("ferrite-bench-tests"),
             keep_data: false,
@@ -234,24 +354,135 @@ mod tests {
 
     #[test]
     fn every_workload_runs_on_reference_engine() {
-        for w in [
-            Workload::Fillseq,
-            Workload::Fillrandom,
-            Workload::Overwrite,
-            Workload::Readrandom,
-            Workload::Scan,
-            Workload::YcsbA,
-            Workload::YcsbB,
-            Workload::YcsbC,
-            Workload::YcsbD,
-            Workload::YcsbE,
-            Workload::YcsbF,
-        ] {
+        for w in ALL {
             let r = run(&cfg(w)).unwrap();
             assert!(r.ops > 0, "{w:?}");
             assert!(!r.latency.is_empty(), "{w:?}");
         }
     }
+
+    #[test]
+    fn every_workload_runs_on_four_threads() {
+        for w in ALL {
+            // Neither count divides by 4, so the remainder split is exercised.
+            let c = RunConfig {
+                threads: 4,
+                num_keys: 2_003,
+                ops: 2_001,
+                ..cfg(w)
+            };
+            let r = run(&c).unwrap();
+            let want = if w == Workload::Fillseq { 2_003 } else { 2_001 };
+            assert_eq!(r.threads, 4);
+            assert_eq!(r.ops, want, "{w:?}");
+            let timed: u64 = r.latency.values().map(|l| l.count).sum();
+            assert_eq!(timed, want, "{w:?}");
+            assert_eq!(r.reads_found, r.reads_total, "{w:?}");
+        }
+    }
+
+    #[test]
+    fn zero_threads_is_an_error() {
+        let c = RunConfig {
+            threads: 0,
+            ..cfg(Workload::Fillseq)
+        };
+        assert!(run(&c).is_err());
+    }
+
+    type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    /// Hashes every call the runner makes, including key and value bytes.
+    struct Tracing {
+        map: std::sync::Mutex<(Map, u64)>,
+        out: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Tracing {
+        fn note(&self, tag: u8, a: &[u8], b: &[u8]) {
+            let mut g = self.map.lock().unwrap();
+            let mut h = g.1;
+            for &x in [tag].iter().chain(a).chain(b) {
+                h = (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            g.1 = h;
+            self.out.store(h, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl KvEngine for Tracing {
+        fn put(&self, key: &[u8], value: &[u8]) -> BenchResult<()> {
+            self.note(1, key, value);
+            self.map
+                .lock()
+                .unwrap()
+                .0
+                .insert(key.to_vec(), value.to_vec());
+            Ok(())
+        }
+        fn get(&self, key: &[u8]) -> BenchResult<Option<Vec<u8>>> {
+            self.note(2, key, &[]);
+            Ok(self.map.lock().unwrap().0.get(key).cloned())
+        }
+        fn delete(&self, _: &[u8]) -> BenchResult<()> {
+            unreachable!("no workload deletes")
+        }
+        fn scan(&self, start: &[u8], limit: usize) -> BenchResult<usize> {
+            self.note(3, start, &(limit as u64).to_le_bytes());
+            Ok(0)
+        }
+        fn flush(&self) -> BenchResult<()> {
+            Ok(())
+        }
+    }
+
+    /// The hashes were recorded from the single-threaded harness that produced
+    /// the schema-1 results. If this fails, new single-threaded results are no
+    /// longer comparable with the published ones.
+    #[test]
+    fn one_thread_issues_the_same_calls_as_the_schema_1_harness() {
+        let got: Vec<u64> = ALL
+            .iter()
+            .map(|&w| {
+                let out = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let engine = Tracing {
+                    map: std::sync::Mutex::new((BTreeMap::new(), 0xcbf2_9ce4_8422_2325)),
+                    out: out.clone(),
+                };
+                run_with(&cfg(w), |_| Ok(Box::new(engine))).unwrap();
+                out.load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .collect();
+        assert_eq!(got, GOLDEN, "{got:#018x?}");
+    }
+
+    const GOLDEN: [u64; 11] = [
+        0x58ce_752f_f896_01a1,
+        0x1545_1eae_49b1_8146,
+        0xadf8_a365_90af_ca8e,
+        0x1d8a_4e3c_7590_8fe2,
+        0xef25_1f37_78d2_ed6e,
+        0x2daf_3a1a_a52e_04b8,
+        0x037c_d3a1_f517_8e8d,
+        0x4f79_e701_1e76_22d9,
+        0x42dc_8ff6_74f3_fd2a,
+        0x0c44_e0c0_d192_8e9a,
+        0x476e_f2df_780a_4252,
+    ];
+
+    const ALL: [Workload; 11] = [
+        Workload::Fillseq,
+        Workload::Fillrandom,
+        Workload::Overwrite,
+        Workload::Readrandom,
+        Workload::Scan,
+        Workload::YcsbA,
+        Workload::YcsbB,
+        Workload::YcsbC,
+        Workload::YcsbD,
+        Workload::YcsbE,
+        Workload::YcsbF,
+    ];
 
     #[test]
     fn reads_of_preloaded_keys_all_hit() {

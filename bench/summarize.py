@@ -1,5 +1,8 @@
 """Summarizes ferrite-bench JSON lines: median (min-max) per configuration.
 
+Runs with different client thread counts are separate configurations. Schema 1
+reports have no `threads` field; they were all single-threaded.
+
 Usage: python bench/summarize.py RESULTS.jsonl
 """
 
@@ -14,7 +17,7 @@ def main(path):
     with open(path, encoding="utf-8") as f:
         for line in f:
             r = json.loads(line)
-            key = (r["workload"], r["durability"], r["num_keys"])
+            key = (r["workload"], r["durability"], r["num_keys"], r.get("threads", 1))
             runs[key, r["engine"]].append(r)
 
     engines = sorted({engine for _, engine in runs})
@@ -24,9 +27,9 @@ def main(path):
         ("Disk usage, MiB", lambda r: r["disk_bytes"] / 2**20, "{:,.1f}"),
     ]:
         print(f"\n## {title}\n")
-        print("| workload | durability | keys | " + " | ".join(engines) + " |")
-        print("|---|---|---|" + "---|" * len(engines))
-        for key in sorted({key for key, _ in runs}, key=lambda k: (k[1], k[2], k[0])):
+        print("| workload | durability | keys | threads | " + " | ".join(engines) + " |")
+        print("|---|---|---|---|" + "---|" * len(engines))
+        for key in sorted({key for key, _ in runs}, key=lambda k: (k[1], k[2], k[0], k[3])):
             cells = []
             for engine in engines:
                 values = [pick(r) for r in runs.get((key, engine), [])]
@@ -37,7 +40,7 @@ def main(path):
                 if title.startswith("Throughput"):
                     cell += f" ({fmt.format(min(values))}-{fmt.format(max(values))})"
                 cells.append(cell)
-            print(f"| {key[0]} | {key[1]} | {key[2]:,} | " + " | ".join(cells) + " |")
+            print(f"| {key[0]} | {key[1]} | {key[2]:,} | {key[3]} | " + " | ".join(cells) + " |")
 
 
 if __name__ == "__main__":
