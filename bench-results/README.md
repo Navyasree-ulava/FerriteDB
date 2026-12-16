@@ -10,5 +10,7 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   Phase 1 on the same machine (not publishable).
 * [2026-12-16, Windows, NVMe](2026-12-16-windows-nvme-scaling.md): Phase 3 thread scaling, 1 to 8 client
   threads against the other engines (not publishable).
+* [2026-12-16, Windows, NVMe](2026-12-16-windows-nvme-phase4.md): Phase 4 against Phase 3, and the cost of
+  transactions (not publishable).
 
 `python bench/summarize.py FILE.jsonl` prints the tables.

@@ -79,7 +79,9 @@ which is left for the profile-driven work in Phase 5.
 ## Phase 4: MVCC ✅
 
 Done: snapshots, snapshot iterators and optimistic transactions are
-implemented, with snapshot-isolation tests under concurrency.
+implemented, with snapshot-isolation tests under concurrency. No measurable
+slowdown when unused; transactions cost about 15% on YCSB F
+([results](../bench-results/2026-12-16-windows-nvme-phase4.md)).
 
 - Snapshots pinning a sequence number; compaction respects the oldest one
 - Consistent iterators over a snapshot
