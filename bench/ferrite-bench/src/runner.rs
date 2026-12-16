@@ -34,6 +34,8 @@ pub struct RunConfig {
     pub threads: usize,
     /// Maximum scan length.
     pub scan_len: usize,
+    /// Run read-modify-writes as transactions. FerriteDB and ycsb-f only.
+    pub txn: bool,
     /// Parent directory for the run's data directory. Should be on the disk
     /// being measured, never a tmpfs.
     pub data_root: PathBuf,
@@ -78,6 +80,7 @@ struct Totals {
     reads_found: u64,
     reads_total: u64,
     user_bytes: u64,
+    aborts: u64,
 }
 
 impl Totals {
@@ -89,6 +92,7 @@ impl Totals {
         self.reads_found += other.reads_found;
         self.reads_total += other.reads_total;
         self.user_bytes += other.user_bytes;
+        self.aborts += other.aborts;
     }
 }
 
@@ -106,6 +110,7 @@ impl Client {
         &mut self,
         engine: &dyn KvEngine,
         values: &ValuePool,
+        txn: bool,
         failed: &AtomicBool,
     ) -> BenchResult<()> {
         // Counters live on this thread's stack while it runs, so threads do
@@ -139,14 +144,21 @@ impl Client {
                     std::hint::black_box(engine.scan(&key, len)?);
                     t.rec.scan.record(start.elapsed().as_nanos() as u64);
                 }
-                // Not atomic: another thread may write the key between the
-                // read and the write.
+                // Without `txn` this is not atomic: another thread may write
+                // the key between the read and the write.
                 Op::ReadModifyWrite(id) => {
                     make_key(id, &mut key);
                     let value = values.get(&mut self.value_rng);
                     let start = Instant::now();
-                    let found = engine.get(&key)?.is_some();
-                    engine.put(&key, value)?;
+                    let found = if txn {
+                        let (found, aborts) = engine.read_modify_write_txn(&key, value)?;
+                        t.aborts += aborts;
+                        found
+                    } else {
+                        let found = engine.get(&key)?.is_some();
+                        engine.put(&key, value)?;
+                        found
+                    };
                     t.rec.rmw.record(start.elapsed().as_nanos() as u64);
                     t.reads_total += 1;
                     t.reads_found += u64::from(found);
@@ -173,6 +185,22 @@ fn run_with(
     }
     if cfg.threads == 0 {
         return Err("threads must be > 0".into());
+    }
+    if cfg.txn {
+        if cfg.engine != "ferritedb" {
+            return Err(format!(
+                "--txn is only supported by the ferritedb engine, not {:?}",
+                cfg.engine
+            )
+            .into());
+        }
+        if cfg.workload != Workload::YcsbF {
+            return Err(format!(
+                "--txn is only supported by the ycsb-f workload, not {:?}",
+                cfg.workload
+            )
+            .into());
+        }
     }
     std::fs::create_dir_all(&cfg.data_root)?;
     let dir = tempfile::Builder::new()
@@ -223,7 +251,7 @@ fn run_with(
     let timed = |client: &mut Client| -> BenchResult<(Instant, Instant)> {
         barrier.wait();
         let start = Instant::now();
-        let result = client.run(engine.as_ref(), &values, &failed);
+        let result = client.run(engine.as_ref(), &values, cfg.txn, &failed);
         let end = Instant::now();
         if result.is_err() {
             failed.store(true, Ordering::Relaxed);
@@ -262,6 +290,7 @@ fn run_with(
         reads_found,
         reads_total,
         user_bytes,
+        aborts,
     } = totals;
 
     let flush_start = Instant::now();
@@ -312,6 +341,8 @@ fn run_with(
         durability: cfg.durability,
         seed: cfg.seed,
         threads: cfg.threads,
+        txn: cfg.txn,
+        aborts,
         load_secs,
         elapsed_secs: elapsed,
         throughput_ops_per_sec: if elapsed > 0.0 {
@@ -347,6 +378,7 @@ mod tests {
             seed: 7,
             threads: 1,
             scan_len: 10,
+            txn: false,
             data_root: std::env::temp_dir().join("ferrite-bench-tests"),
             keep_data: false,
         }
@@ -388,6 +420,38 @@ mod tests {
             ..cfg(Workload::Fillseq)
         };
         assert!(run(&c).is_err());
+    }
+
+    #[test]
+    fn txn_runs_ycsb_f_on_ferritedb() {
+        let c = RunConfig {
+            engine: "ferritedb".into(),
+            threads: 4,
+            txn: true,
+            ..cfg(Workload::YcsbF)
+        };
+        let r = run(&c).unwrap();
+        assert!(r.txn);
+        let timed: u64 = r.latency.values().map(|l| l.count).sum();
+        assert_eq!(timed, 2_000, "retries are not separate operations");
+        assert_eq!(r.reads_found, r.reads_total);
+    }
+
+    #[test]
+    fn txn_rejects_other_engines_and_workloads() {
+        let c = RunConfig {
+            txn: true,
+            ..cfg(Workload::YcsbF)
+        };
+        let e = run(&c).unwrap_err().to_string();
+        assert!(e.contains("ferritedb engine"), "{e}");
+        let c = RunConfig {
+            engine: "ferritedb".into(),
+            txn: true,
+            ..cfg(Workload::YcsbA)
+        };
+        let e = run(&c).unwrap_err().to_string();
+        assert!(e.contains("ycsb-f workload"), "{e}");
     }
 
     type Map = BTreeMap<Vec<u8>, Vec<u8>>;

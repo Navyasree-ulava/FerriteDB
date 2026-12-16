@@ -1,7 +1,8 @@
 """Summarizes ferrite-bench JSON lines: median (min-max) per configuration.
 
 Runs with different client thread counts are separate configurations. Schema 1
-reports have no `threads` field; they were all single-threaded.
+reports have no `threads` field; they were all single-threaded. Runs with
+--txn get their own column.
 
 Usage: python bench/summarize.py RESULTS.jsonl
 """
@@ -18,7 +19,8 @@ def main(path):
         for line in f:
             r = json.loads(line)
             key = (r["workload"], r["durability"], r["num_keys"], r.get("threads", 1))
-            runs[key, r["engine"]].append(r)
+            engine = r["engine"] + (" (txn)" if r.get("txn") else "")
+            runs[key, engine].append(r)
 
     engines = sorted({engine for _, engine in runs})
     for title, pick, fmt in [

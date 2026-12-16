@@ -41,6 +41,12 @@ pub trait KvEngine: Send + Sync {
         }
         self.flush()
     }
+    /// Reads `key` and replaces it with `value` in one transaction, retrying
+    /// until it commits. Returns whether the key existed and how many
+    /// attempts were aborted by a conflict.
+    fn read_modify_write_txn(&self, _key: &[u8], _value: &[u8]) -> BenchResult<(bool, u64)> {
+        Err("this engine adapter does not support transactions".into())
+    }
     /// Makes all previous writes durable.
     fn flush(&self) -> BenchResult<()>;
 }

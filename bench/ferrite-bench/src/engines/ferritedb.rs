@@ -35,7 +35,33 @@ impl FerriteEngine {
     }
 }
 
+/// One transactional read-modify-write, retried until it commits.
+/// `before_commit` runs in every attempt; tests use it to cause conflicts.
+fn rmw_txn(
+    db: &Db,
+    key: &[u8],
+    value: &[u8],
+    mut before_commit: impl FnMut(),
+) -> BenchResult<(bool, u64)> {
+    let mut aborts = 0;
+    loop {
+        let mut txn = db.transaction();
+        let found = txn.get_for_update(key)?.is_some();
+        txn.put(key, value);
+        before_commit();
+        match txn.commit() {
+            Ok(()) => return Ok((found, aborts)),
+            Err(e) if e.is_conflict() => aborts += 1,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 impl KvEngine for FerriteEngine {
+    fn read_modify_write_txn(&self, key: &[u8], value: &[u8]) -> BenchResult<(bool, u64)> {
+        rmw_txn(&self.db, key, value, || {})
+    }
+
     fn put(&self, key: &[u8], value: &[u8]) -> BenchResult<()> {
         Ok(self.db.put(key, value)?)
     }
@@ -72,5 +98,28 @@ impl KvEngine for FerriteEngine {
 
     fn flush(&self) -> BenchResult<()> {
         Ok(self.db.flush()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_conflicting_commit_is_counted_and_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = FerriteEngine::open(dir.path(), Durability::Buffered).unwrap();
+        let db = &engine.db;
+        db.put(b"k", b"old").unwrap();
+        let mut attempts = 0;
+        let result = rmw_txn(db, b"k", b"mine", || {
+            attempts += 1;
+            if attempts <= 2 {
+                db.put(b"k", b"theirs").unwrap();
+            }
+        });
+        assert_eq!(result.unwrap(), (true, 2));
+        assert_eq!(attempts, 3);
+        assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"mine"[..]));
     }
 }

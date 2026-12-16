@@ -45,6 +45,13 @@ pub struct Report {
     pub seed: u64,
     /// Client threads issuing the timed operations.
     pub threads: usize,
+    /// Whether read-modify-writes ran as transactions (`--txn`). Omitted when
+    /// false, which is also what a report without the field means.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub txn: bool,
+    /// Commits that failed with a conflict and were retried. Zero without
+    /// `--txn`; reports from before the field existed had none.
+    pub aborts: u64,
     /// Untimed preload duration, if the workload preloads.
     pub load_secs: Option<f64>,
     /// Wall-clock duration of the timed phase.
@@ -170,6 +177,9 @@ impl Report {
             "  throughput    {:.0} ops/s over {:.2} s (+{:.2} s final flush)",
             self.throughput_ops_per_sec, self.elapsed_secs, self.final_flush_secs
         );
+        if self.txn {
+            let _ = writeln!(s, "  txn aborts    {} (retried)", self.aborts);
+        }
         for (op, l) in &self.latency {
             let _ = writeln!(
                 s,

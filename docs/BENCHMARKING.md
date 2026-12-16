@@ -83,10 +83,31 @@ for example, allow one write transaction at a time).
   insert counter.
 * `ycsb-f` read-modify-write is a `get` followed by a `put` and is **not
   atomic**: another thread can write the key in between. It measures the cost
-  of the two calls, not a transaction.
+  of the two calls, not a transaction, unless `--txn` is given (below).
 * Latency is per operation as seen by its thread, merged over all threads, so
   it includes time spent waiting for other clients. Only compare runs with the
   same thread count, unless thread scaling is the thing being measured.
+
+### Transactions
+
+`--txn` runs every `ycsb-f` read-modify-write as a transaction:
+`db.transaction()`, `get_for_update`, `put`, `commit`. A commit that fails with
+a conflict is retried in a new transaction until it succeeds. Reads stay plain
+`get`s. Only the `ferritedb` engine and the `ycsb-f` workload accept the flag.
+
+* An operation counts once, and its latency runs from the first attempt until
+  the successful commit, so it includes its retries.
+* The report's `aborts` field is the number of commits that failed with a
+  conflict and were retried. It is 0 without `--txn`. The abort rate depends
+  on the thread count and on key skew, so quote both with it.
+* Reports from such runs carry `"txn": true`; the field is absent otherwise.
+  Schema-2 reports written before these fields existed are non-transactional
+  runs with no aborts. `bench/summarize.py` puts `--txn` runs in their own
+  column.
+
+`bench/run-phase4.sh OLD_CHECKOUT OUT_PREFIX` runs the Phase 4 matrix: an
+alternating before/after comparison against the build in `OLD_CHECKOUT`, plus
+the transactional runs on the current build.
 
 ## Durability: compare like with like
 

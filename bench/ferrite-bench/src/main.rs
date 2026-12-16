@@ -46,6 +46,11 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     threads: usize,
 
+    /// Run each read-modify-write in a transaction, retrying on conflict
+    /// (ferritedb with ycsb-f only).
+    #[arg(long)]
+    txn: bool,
+
     /// Maximum keys per scan.
     #[arg(long, default_value_t = 100)]
     scan_len: usize,
@@ -88,6 +93,7 @@ fn main() -> BenchResult<()> {
         seed: cli.seed,
         threads: cli.threads,
         scan_len: cli.scan_len,
+        txn: cli.txn,
         data_root: cli.data_dir,
         keep_data: cli.keep_data,
     };
