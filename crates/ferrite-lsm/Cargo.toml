@@ -20,3 +20,11 @@ proptest.workspace = true
 
 [lints]
 workspace = true
+
+# A normal (not dev) dependency because the SuperVersion cell in library code
+# switches to loom's primitives under cfg(loom).
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[target.'cfg(not(loom))'.dependencies]
+arc-swap.workspace = true

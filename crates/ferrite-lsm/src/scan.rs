@@ -22,22 +22,23 @@ impl Db {
     /// Iterates the keys in `range` in order, as of now. Writes made after
     /// the call are not visible to the iterator.
     pub fn scan<K: AsRef<[u8]>>(&self, range: impl RangeBounds<K>) -> Result<DbIterator> {
-        let (seq, view) = self.read_view();
-        let mut children: Vec<BoxedIter> = vec![Box::new(view.mem.iter())];
-        if let Some(imm) = &view.imm {
+        // An owned `Arc`: the iterator keeps the SuperVersion alive.
+        let (sv, seq) = self.super_version_full();
+        let mut children: Vec<BoxedIter> = vec![Box::new(sv.mem.iter())];
+        for imm in &sv.imms {
             children.push(Box::new(imm.iter()));
         }
         // L0 files overlap and need an iterator each; every other level is
         // one iterator that opens files as the scan reaches them.
-        for f in &view.version.files[0] {
+        for f in &sv.version.files[0] {
             children.push(Box::new(self.tables.get(f.number)?.iter()));
         }
-        for level in view.version.files[1..].iter().filter(|l| !l.is_empty()) {
+        for level in sv.version.files[1..].iter().filter(|l| !l.is_empty()) {
             let tables = Arc::clone(&self.tables);
             children.push(Box::new(LevelIter::new(level.clone(), tables)));
         }
         let merged = MergingIterator::new(children);
         let (start, end) = (owned(range.start_bound()), owned(range.end_bound()));
-        Ok(DbIterator::new(merged, view, seq, start, end))
+        Ok(DbIterator::new(merged, sv, seq, start, end))
     }
 }

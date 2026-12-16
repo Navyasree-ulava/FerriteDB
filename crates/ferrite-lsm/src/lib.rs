@@ -24,6 +24,7 @@ mod merge;
 mod options;
 mod scan;
 mod stats;
+mod super_version;
 mod table_cache;
 pub mod version_edit;
 pub mod version_set;

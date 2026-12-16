@@ -39,8 +39,16 @@ cargo +nightly miri test -p ferrite-core -p ferrite-memtable
 
 # loom model checking (separate target dir keeps the normal build cache valid)
 RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
-  cargo test -p ferrite-memtable --release --lib loom
+  cargo test -p ferrite-memtable -p ferrite-lsm --release --lib loom
 ```
+
+The `ferrite-lsm` models check the SuperVersion load order
+(`super_version.rs`): a writer that inserts and flushes, a compactor that
+keeps only the newest version of a key, and a reader that must always see a
+value that was current at some point during its read. A `should_panic` model
+with the load order reversed shows the check can fail. Under `cfg(loom)` the
+`ArcSwap` is replaced by a loom `RwLock<Arc<_>>`; the engine itself is not
+modelled, only the protocol type it uses.
 
 Long-running randomized tests (crash loops, big proptest case counts) run
 behind `--ignored` or an environment variable so `cargo test` stays fast;

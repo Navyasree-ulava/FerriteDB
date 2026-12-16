@@ -160,10 +160,24 @@ loss under exactly those rules, which is how recovery is tested.
 | Component | Readers | Writers |
 |---|---|---|
 | memtable skiplist | lock-free (`Acquire` loads) | CAS-linked inserts |
-| SuperVersion | `Arc` clone via atomic swap | swapped by flush/compaction |
+| SuperVersion | atomic load (`arc-swap`), no lock | swapped by flush/compaction |
 | WAL | n/a | one leader per write group |
 | block cache | sharded locks | sharded locks |
 | flush / compaction | n/a | background threads |
+
+A **SuperVersion** is what a read needs: the active memtable, the immutable
+memtables and the current version (table files). It lives in an `ArcSwap`,
+next to the visible sequence number in an `AtomicU64`; reads take no lock.
+The rule that replaces the old `RwLock`: a reader loads the SuperVersion
+first and the sequence number second (`Acquire`), and writers install a
+SuperVersion only after every entry in its immutable parts is visible
+(memtable insert, then a `Release` store of the sequence number, then the
+swap). Loading in the reverse order can miss a key entirely, because
+compaction keeps only the newest version of each key. Point reads use an
+`arc-swap` guard, which avoids touching the reference count; scans hold an
+owned `Arc`. Why guards are safe with `Weak`-based obsolete-file tracking,
+and the loom models of the protocol (including a negative control with the
+order reversed), are in `ferrite-lsm/src/super_version.rs`.
 
 ## Extensibility toward SQL
 

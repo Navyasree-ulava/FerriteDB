@@ -488,6 +488,71 @@ fn reads_never_miss_while_compaction_discards_old_versions() {
     });
 }
 
+/// `get` reads through an arc-swap guard, which holds no strong count while
+/// its SuperVersion is current. The files it can see must survive the
+/// compactions that replace them until the guard is dropped, because
+/// obsolete-file deletion tracks readers with `Weak::upgrade`.
+#[test]
+fn a_guarded_read_keeps_its_files_through_compaction() {
+    let fs = Arc::new(MemFs::new());
+    let db = open(&fs, tiny_levels());
+    let table_numbers = |fs: &MemFs| -> std::collections::HashSet<u64> {
+        let names = fs.list_dir(Path::new(DIR)).unwrap();
+        names
+            .iter()
+            .filter_map(|n| match crate::filename::FileKind::parse(n) {
+                Some(crate::filename::FileKind::Table(t)) => Some(t),
+                _ => None,
+            })
+            .collect()
+    };
+    let write_round = |round: u32| {
+        for i in 0..500u32 {
+            db.put(format!("k{i:04}"), [round as u8; 20]).unwrap();
+        }
+        db.flush().unwrap();
+    };
+    write_round(0);
+
+    let (guard, _) = db.super_version();
+    let held: Vec<u64> = guard
+        .version
+        .files
+        .iter()
+        .flatten()
+        .map(|f| f.number)
+        .collect();
+    assert!(!held.is_empty());
+    for round in 1..6 {
+        write_round(round);
+    }
+    let current: std::collections::HashSet<u64> = db
+        .super_version()
+        .0
+        .version
+        .files
+        .iter()
+        .flatten()
+        .map(|f| f.number)
+        .collect();
+    assert!(
+        held.iter().any(|n| !current.contains(n)),
+        "compaction should have replaced some of the guarded files"
+    );
+    let on_disk = table_numbers(&fs);
+    for n in &held {
+        assert!(on_disk.contains(n), "table {n} deleted under a guard");
+    }
+
+    drop(guard);
+    write_round(6);
+    let on_disk = table_numbers(&fs);
+    assert!(
+        held.iter().any(|n| !on_disk.contains(n)),
+        "files are deleted once the guard is gone"
+    );
+}
+
 #[test]
 fn scans_open_files_as_they_reach_them_and_the_cache_is_bounded() {
     let fs = Arc::new(MemFs::new());
@@ -534,8 +599,8 @@ fn deleted_tables_leave_the_table_cache() {
     }
     db.flush().unwrap();
     let live: std::collections::HashSet<u64> = db
-        .read_view()
-        .1
+        .super_version()
+        .0
         .version
         .files
         .iter()

@@ -7,8 +7,8 @@ use ferrite_core::iter::InternalIterator;
 use ferrite_core::key::ParsedInternalKey;
 use ferrite_core::{Error, Result, SeqNo, ValueKind};
 
-use crate::db::ReadView;
 use crate::merge::MergingIterator;
+use crate::super_version::SuperVersion;
 
 /// Iterator over `(key, value)` pairs in key order, as of the moment the
 /// scan started. Hides older versions, tombstones and newer writes.
@@ -21,13 +21,13 @@ pub struct DbIterator {
     last_user_key: Option<Vec<u8>>,
     done: bool,
     /// Keeps the memtables and version of the scan alive.
-    _view: Arc<ReadView>,
+    _sv: Arc<SuperVersion>,
 }
 
 impl DbIterator {
     pub(crate) fn new(
         mut inner: MergingIterator,
-        view: Arc<ReadView>,
+        sv: Arc<SuperVersion>,
         snapshot: SeqNo,
         start: Bound<Vec<u8>>,
         end: Bound<Vec<u8>>,
@@ -49,7 +49,7 @@ impl DbIterator {
             end,
             last_user_key,
             done: false,
-            _view: view,
+            _sv: sv,
         }
     }
 

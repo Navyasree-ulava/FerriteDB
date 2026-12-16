@@ -1,21 +1,19 @@
 //! The database: write path, flush, compaction, point reads and recovery.
 //!
-//! # Phase 1 concurrency model
+//! # Concurrency model
 //!
 //! * Writes (and flushes and compactions, which run inline when the memtable
 //!   fills) are serialized by the `write` mutex.
-//! * Reads never take that mutex. They clone the current [`ReadView`]
-//!   (memtable, immutable memtable, version) and load the visible sequence
-//!   number together, under a briefly held `RwLock`.
-//!
-//! Holding the lock for both is what keeps reads consistent. The view cannot
-//! be swapped meanwhile, so everything at or below the sequence number is in
-//! it; and the number is no older than any data in the view's tables, so a
-//! compaction cannot have discarded the version the reader needs.
+//! * Reads never take a lock. They load the current [`SuperVersion`]
+//!   (memtable, immutable memtables, version) from an atomically swapped
+//!   pointer, then the visible sequence number. The order, and the invariant writers keep
+//!   so that it is enough, are explained in [`crate::super_version`].
+//! * A writer inserts into the memtable, then stores the visible sequence
+//!   number with `Release`; flush and compaction install a new SuperVersion
+//!   only after the data in it is visible.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ferrite_cache::{Cache, Policy};
 use ferrite_core::fs::{FileLock, FileSystem, StdFs};
@@ -30,17 +28,10 @@ use crate::compaction::{self, CompactPointers, Compaction, Outputs};
 use crate::filename::{FileKind, LOCK};
 use crate::options::{Durability, Options};
 use crate::stats::{Counters, Stats, add};
+use crate::super_version::{Guard, Published, SuperVersion};
 use crate::table_cache::TableCache;
 use crate::version_edit::{FileMetaData, VersionEdit};
 use crate::version_set::{Version, VersionSet};
-
-/// What a reader needs: an immutable snapshot of the data sources.
-#[derive(Debug)]
-pub(crate) struct ReadView {
-    pub(crate) mem: Arc<MemTable>,
-    pub(crate) imm: Option<Arc<MemTable>>,
-    pub(crate) version: Arc<Version>,
-}
 
 #[derive(Debug)]
 struct WriteState {
@@ -61,8 +52,7 @@ pub struct Db {
     dir: PathBuf,
     opts: Options,
     write: Mutex<WriteState>,
-    view: RwLock<Arc<ReadView>>,
-    visible_seq: AtomicU64,
+    read: Published<SuperVersion>,
     pub(crate) tables: Arc<TableCache>,
     counters: Counters,
     _lock: FileLock,
@@ -174,13 +164,13 @@ impl Db {
         versions.log_and_apply(edit)?;
 
         let active = Arc::new(MemTable::new());
-        let view = ReadView {
+        let sv = SuperVersion {
             mem: Arc::clone(&active),
-            imm: None,
+            imms: Vec::new(),
             version: versions.current(),
         };
         let db = Db {
-            view: RwLock::new(Arc::new(view)),
+            read: Published::new(Arc::new(sv), last_seq.get()),
             write: Mutex::new(WriteState {
                 mem: active,
                 wal,
@@ -189,7 +179,6 @@ impl Db {
                 compact_pointers: CompactPointers::default(),
                 bg_error: None,
             }),
-            visible_seq: AtomicU64::new(last_seq.get()),
             fs,
             dir,
             opts,
@@ -205,15 +194,32 @@ impl Db {
         self.write.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn read_view(&self) -> (SeqNo, Arc<ReadView>) {
-        // Both under the lock; see the module docs.
-        let current = self.view.read().unwrap_or_else(|e| e.into_inner());
-        let seq = SeqNo::new(self.visible_seq.load(Ordering::Acquire)).expect("valid seqno");
-        (seq, Arc::clone(&current))
+    /// The current SuperVersion and the sequence number to read it at, for
+    /// a short read. See [`crate::super_version`] for the load order.
+    pub(crate) fn super_version(&self) -> (Guard<SuperVersion>, SeqNo) {
+        let (sv, seq) = self.read.load();
+        (sv, SeqNo::new(seq).expect("valid seqno"))
     }
 
-    fn publish_view(&self, view: ReadView) {
-        *self.view.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(view);
+    /// Like [`super_version`](Self::super_version), for reads that outlive
+    /// the call, such as iterators.
+    pub(crate) fn super_version_full(&self) -> (Arc<SuperVersion>, SeqNo) {
+        let (sv, seq) = self.read.load_full();
+        (sv, SeqNo::new(seq).expect("valid seqno"))
+    }
+
+    /// Installs a new SuperVersion. Everything in it must already be visible.
+    fn install_super_version(
+        &self,
+        mem: &Arc<MemTable>,
+        imms: Vec<Arc<MemTable>>,
+        version: Arc<Version>,
+    ) {
+        self.read.install(Arc::new(SuperVersion {
+            mem: Arc::clone(mem),
+            imms,
+            version,
+        }));
     }
 
     /// Sets `key` to `value` with the default durability.
@@ -279,7 +285,8 @@ impl Db {
             .sum();
         add(&self.counters.user_bytes_written, user_bytes as u64);
         w.last_seq = last;
-        self.visible_seq.store(last.get(), Ordering::Release);
+        // After the memtable insert, so a reader that sees `last` sees the data.
+        self.read.publish_seq(last.get());
 
         if w.mem.approximate_memory_usage() >= self.opts.write_buffer_size {
             self.flush_locked(&mut w)?;
@@ -316,11 +323,7 @@ impl Db {
         let new_wal = LogWriter::new(self.fs.create(&self.wal_path(wal_number))?);
         let imm = std::mem::replace(&mut w.mem, Arc::new(MemTable::new()));
         let version = w.versions.current();
-        self.publish_view(ReadView {
-            mem: Arc::clone(&w.mem),
-            imm: Some(Arc::clone(&imm)),
-            version,
-        });
+        self.install_super_version(&w.mem, vec![Arc::clone(&imm)], version);
 
         // 2. Write the table; make it and the new WAL's name durable.
         let table_number = w.versions.new_file_number();
@@ -338,11 +341,7 @@ impl Db {
         w.versions.log_and_apply(edit)?;
         let old_wal = std::mem::replace(&mut w.wal, new_wal);
         drop(old_wal);
-        self.publish_view(ReadView {
-            mem: Arc::clone(&w.mem),
-            imm: None,
-            version: w.versions.current(),
-        });
+        self.install_super_version(&w.mem, Vec::new(), w.versions.current());
 
         // 4. Clean up. Failure here only leaves garbage for the next open.
         let _ = self.remove_obsolete(&w.versions);
@@ -389,11 +388,7 @@ impl Db {
         };
         w.versions.log_and_apply(c.edit(outputs))?;
         w.compact_pointers[c.level] = c.pointer();
-        self.publish_view(ReadView {
-            mem: Arc::clone(&w.mem),
-            imm: None,
-            version: w.versions.current(),
-        });
+        self.install_super_version(&w.mem, Vec::new(), w.versions.current());
         // Failure here only leaves garbage for later.
         let _ = self.remove_obsolete(&w.versions);
         Ok(())
@@ -432,9 +427,11 @@ impl Db {
     /// Reads the newest value of `key`.
     pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
         let key = key.as_ref();
-        let (seq, view) = self.read_view();
+        // A guard, not an `Arc` clone: see "Guards and file deletion" in
+        // `super_version`.
+        let (sv, seq) = self.super_version();
         add(&self.counters.gets, 1);
-        for mem in std::iter::once(&view.mem).chain(view.imm.as_ref()) {
+        for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
             match mem.get(key, seq) {
                 Lookup::Found(v) => return Ok(Some(v)),
                 Lookup::Deleted => return Ok(None),
@@ -445,7 +442,7 @@ impl Db {
         // L0 files overlap, so try each, newest first. A deeper level has at
         // most one file that can hold the key, and holds older data than the
         // levels above it.
-        let version = &view.version;
+        let version = &sv.version;
         let level0 = version.files[0].iter().rev().map(|f| (0, f));
         let deeper = version.files.iter().enumerate().skip(1);
         let deeper = deeper.filter_map(|(n, level)| {
@@ -478,7 +475,7 @@ impl Db {
 
     /// Sizes and activity per level since the database was opened.
     pub fn stats(&self) -> Stats {
-        self.counters.snapshot(&self.read_view().1.version)
+        self.counters.snapshot(&self.super_version().0.version)
     }
 
     /// Block cache lookups that hit and that missed (diagnostics and tests).
@@ -490,13 +487,13 @@ impl Db {
 
     /// Number of live table files at each level (diagnostics and tests).
     pub fn level_file_counts(&self) -> [usize; crate::NUM_LEVELS] {
-        let view = self.read_view().1;
-        std::array::from_fn(|level| view.version.files[level].len())
+        let sv = self.super_version().0;
+        std::array::from_fn(|level| sv.version.files[level].len())
     }
 
     /// Number of live table files (diagnostics and tests).
     pub fn num_table_files(&self) -> usize {
-        self.read_view().1.version.num_files()
+        self.super_version().0.version.num_files()
     }
 }
 

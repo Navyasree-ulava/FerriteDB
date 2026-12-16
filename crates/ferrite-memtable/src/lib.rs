@@ -35,7 +35,7 @@ pub use skiplist::{Cursor, Position, SkipList};
 #[cfg(test)]
 mod tests;
 
-#[cfg(loom)]
+#[cfg(all(test, loom))]
 mod loom_tests;
 
 /// Default memtable capacity before it is frozen and flushed (64 MiB).

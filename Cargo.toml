@@ -20,6 +20,9 @@ ferrite-cache = { path = "crates/ferrite-cache" }
 ferrite-lsm = { path = "crates/ferrite-lsm" }
 ferritedb = { path = "crates/ferritedb" }
 
+# Engine dependencies
+arc-swap = "1.9"
+
 # Benchmark harness. Comparison engines live only in bench/ and are never
 # linked into the engine crates.
 clap = { version = "4.6", features = ["derive"] }

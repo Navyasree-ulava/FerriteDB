@@ -17,5 +17,7 @@ proptest.workspace = true
 [lints]
 workspace = true
 
-[target.'cfg(loom)'.dev-dependencies]
+# A normal (not dev) dependency so that crates depending on this one can be
+# built with cfg(loom) too.
+[target.'cfg(loom)'.dependencies]
 loom = "0.7"

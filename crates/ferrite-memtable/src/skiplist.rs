@@ -350,7 +350,7 @@ impl SkipList {
 
     /// Insert with a chosen tower height and link ordering, so loom tests
     /// can control the shape of the list and run a negative control.
-    #[cfg(loom)]
+    #[cfg(all(test, loom))]
     pub(crate) fn insert_for_loom(
         &self,
         key: &[u8],
@@ -434,7 +434,7 @@ impl SkipList {
     }
 
     /// The keys linked at `level`, in list order (tests only).
-    #[cfg(any(test, loom))]
+    #[cfg(test)]
     pub(crate) fn keys_at_level(&self, level: usize) -> Vec<Vec<u8>> {
         let mut keys = Vec::new();
         // SAFETY: the head has height MAX_HEIGHT > level; every node reached
