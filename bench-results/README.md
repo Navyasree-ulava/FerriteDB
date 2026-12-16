@@ -14,5 +14,7 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   transactions (not publishable).
 * [2026-12-16, Windows, NVMe](2026-12-16-windows-nvme-phase5-diagnosis.md): Phase 5 diagnosis of write scaling and
   uniform reads (not publishable).
+* [2026-12-16, Windows, NVMe](2026-12-16-windows-nvme-phase5-small-groups.md): Phase 5, leader-only inserts for small
+  write groups, before and after (not publishable).
 
 `python bench/summarize.py FILE.jsonl` prints the tables.
