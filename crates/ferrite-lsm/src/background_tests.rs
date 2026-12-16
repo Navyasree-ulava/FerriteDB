@@ -6,7 +6,6 @@
 //! background job is part-way through.
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -270,9 +269,7 @@ fn writers_stall_while_the_immutable_queue_is_full_and_resume() {
         });
         // The first flush holds its table sync; the next switch must wait.
         gate.wait_until_blocked();
-        wait_for("a writer to stall", || {
-            db.inner.stalls.load(Ordering::SeqCst) > 0
-        });
+        wait_for("a writer to stall", || db.stats().stops > 0);
         assert!(!writer.is_finished(), "the writer went past a full queue");
         assert_eq!(db.inner.imm_count(), 1);
         // Reads do not wait for the stall.
@@ -312,6 +309,8 @@ fn a_compaction_output_survives_a_concurrent_cleanup() {
     let (mem, gate, fs) = gated();
     let lazy = Options {
         level0_file_compaction_trigger: 1000,
+        level0_slowdown_writes_trigger: usize::MAX,
+        level0_stop_writes_trigger: usize::MAX,
         write_buffer_size: 64 << 10,
         ..small(2)
     };
@@ -431,9 +430,7 @@ fn a_failed_table_write_wakes_stalled_writers_and_fails_later_writes() {
             Ok(10_000)
         });
         gate.wait_until_blocked();
-        wait_for("a writer to stall", || {
-            db.inner.stalls.load(Ordering::SeqCst) > 0
-        });
+        wait_for("a writer to stall", || db.stats().stops > 0);
         gate.fail_from_now_on();
         gate.release();
         let e = writer.join().unwrap().unwrap_err();
@@ -456,6 +453,8 @@ fn shutdown_during_a_long_compaction_is_prompt() {
     let lazy = Options {
         write_buffer_size: 4 << 20,
         level0_file_compaction_trigger: 1000,
+        level0_slowdown_writes_trigger: usize::MAX,
+        level0_stop_writes_trigger: usize::MAX,
         // One output file, so only the entry count stops the merge.
         target_file_size: 1 << 30,
         durability: Durability::None,
@@ -508,4 +507,196 @@ fn shutdown_during_a_long_compaction_is_prompt() {
     for i in (0..TABLES * PER_TABLE).step_by(997) {
         assert_eq!(db.get(key(i)).unwrap(), Some(vec![(i % TABLES) as u8; 16]));
     }
+}
+
+fn triggers(compact: usize, slowdown: usize, stop: usize) -> Options {
+    Options {
+        level0_file_compaction_trigger: compact,
+        level0_slowdown_writes_trigger: slowdown,
+        level0_stop_writes_trigger: stop,
+        ..small(2)
+    }
+}
+
+/// Keeps compactions paused until dropped. Dropped by a failing assertion
+/// too, so a writer blocked in a `thread::scope` cannot hang the test.
+struct Paused<'a>(&'a Db);
+
+impl<'a> Paused<'a> {
+    fn new(db: &'a Db) -> Self {
+        db.inner.pause_compactions(true);
+        Paused(db)
+    }
+}
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        self.0.inner.pause_compactions(false);
+    }
+}
+
+/// Makes `files` L0 files, one key each, without filling a memtable.
+fn add_level0_files(db: &Db, next: &mut usize, files: usize) {
+    for _ in 0..files {
+        db.put(key(*next), value(*next)).unwrap();
+        *next += 1;
+        db.flush().unwrap();
+    }
+}
+
+fn stop_then_resume(opts: Options) -> Db {
+    let stop = opts.level0_stop_writes_trigger;
+    let (_mem, _gate, fs) = gated();
+    let db = open(&fs, opts);
+    let paused = Paused::new(&db);
+    let mut n = 0;
+    add_level0_files(&db, &mut n, stop);
+    assert_eq!(db.level_file_counts()[0], stop);
+    // At the stop trigger, but the memtable has room: no waiting.
+    db.put(key(n), value(n)).unwrap();
+    n += 1;
+    assert_eq!(db.stats().stops, 0);
+    let end = n + 300;
+    std::thread::scope(|s| {
+        let paused = paused;
+        let db = &db;
+        let writer = s.spawn(move || {
+            for i in n..end {
+                db.put(key(i), value(i)).unwrap();
+            }
+        });
+        wait_for("a writer to stop", || db.stats().stops > 0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!writer.is_finished(), "the writer went past the stop");
+        // It is L0 that stops it: no memtable is waiting to be flushed.
+        assert_eq!(db.inner.imm_count(), 0);
+        assert_eq!(db.level_file_counts()[0], stop);
+        assert_eq!(db.get(key(0)).unwrap(), Some(value(0).into_bytes()));
+        drop(paused);
+        wait_for("the writer to resume", || writer.is_finished());
+        writer.join().unwrap();
+    });
+    db.flush().unwrap();
+    db.wait_for_compactions().unwrap();
+    check_keys(&db, end);
+    assert!(db.stats().stall_micros > 0);
+    db
+}
+
+#[test]
+fn writers_stop_at_the_level0_trigger_and_resume_after_compaction() {
+    stop_then_resume(triggers(2, 3, 4));
+}
+
+/// The compaction that releases the writer only moves a file down.
+#[test]
+fn a_trivial_move_releases_a_stopped_writer() {
+    let db = stop_then_resume(triggers(1, 1, 1));
+    assert!(db.stats().levels[1].trivial_moves > 0);
+}
+
+#[test]
+fn slowdowns_are_counted_once_per_group() {
+    let (_mem, _gate, fs) = gated();
+    let opts = Options {
+        write_buffer_size: 1 << 20,
+        ..triggers(2, 3, 100)
+    };
+    let db = open(&fs, opts);
+    let _paused = Paused::new(&db);
+    let mut n = 0;
+    // Each of these writes sees fewer files than the trigger, and flushes
+    // are never slowed.
+    add_level0_files(&db, &mut n, 3);
+    assert_eq!(db.stats().slowdowns, 0);
+    assert_eq!(db.stats().stall_micros, 0);
+    for i in 1..=5 {
+        db.put(key(n), value(n)).unwrap();
+        n += 1;
+        assert_eq!(db.stats().slowdowns, i);
+    }
+    assert!(db.stats().stall_micros >= 5_000);
+    assert_eq!(db.stats().stops, 0);
+    db.flush().unwrap();
+    assert_eq!(db.stats().slowdowns, 5);
+}
+
+#[test]
+fn flush_does_not_wait_for_the_level0_stop() {
+    let (_mem, _gate, fs) = gated();
+    let db = open(&fs, triggers(2, 3, 4));
+    let paused = Paused::new(&db);
+    std::thread::scope(|s| {
+        let paused = paused;
+        let db = &db;
+        let flusher = s.spawn(move || {
+            let mut n = 0;
+            add_level0_files(db, &mut n, 7);
+        });
+        wait_for("flushes past the stop trigger", || flusher.is_finished());
+        assert_eq!(db.level_file_counts()[0], 7);
+        drop(paused);
+        flusher.join().unwrap();
+    });
+    db.wait_for_compactions().unwrap();
+    check_keys(&db, 7);
+}
+
+#[test]
+fn a_background_error_wakes_a_writer_stopped_on_level0() {
+    let (_mem, _gate, fs) = gated();
+    let db = open(&fs, triggers(2, 3, 4));
+    let paused = Paused::new(&db);
+    let mut n = 0;
+    add_level0_files(&db, &mut n, 4);
+    std::thread::scope(|s| {
+        // Held to the end: only the error may wake the writer.
+        let _paused = paused;
+        let db = &db;
+        let writer = s.spawn(move || -> Result<()> {
+            for i in n..n + 10_000 {
+                db.put(key(i), value(i))?;
+            }
+            Ok(())
+        });
+        wait_for("a writer to stop", || db.stats().stops > 0);
+        assert_eq!(db.inner.imm_count(), 0);
+        assert!(!writer.is_finished());
+        db.inner
+            .inject_bg_error(Error::from(std::io::Error::other("injected error")));
+        wait_for("the writer to fail", || writer.is_finished());
+        let e = writer.join().unwrap().unwrap_err();
+        assert!(e.to_string().contains("injected"), "{e}");
+    });
+}
+
+#[test]
+fn drop_with_compactions_paused_at_the_stop_trigger_does_not_hang() {
+    let (_mem, _gate, fs) = gated();
+    let db = open(&fs, triggers(2, 3, 4));
+    db.inner.pause_compactions(true);
+    let mut n = 0;
+    add_level0_files(&db, &mut n, 4);
+    let dropper = std::thread::spawn(move || drop(db));
+    wait_for("drop to return", || dropper.is_finished());
+    dropper.join().unwrap();
+}
+
+#[test]
+fn level0_triggers_are_validated_at_open() {
+    let (mem, _gate, fs) = gated();
+    for (compact, slowdown, stop) in [(4, 3, 12), (4, 8, 7), (13, 8, 12), (0, 0, 0)] {
+        let opened = Db::open_with_fs(
+            Arc::clone(&fs) as Arc<dyn FileSystem>,
+            DIR,
+            triggers(compact, slowdown, stop),
+        );
+        assert!(
+            matches!(opened, Err(Error::InvalidArgument(_))),
+            "{compact} {slowdown} {stop}: {opened:?}"
+        );
+        assert!(!mem.exists(Path::new(DIR)), "rejected before touching disk");
+    }
+    drop(open(&fs, triggers(4, 4, 4)));
+    drop(open(&fs, triggers(1000, usize::MAX, usize::MAX)));
 }

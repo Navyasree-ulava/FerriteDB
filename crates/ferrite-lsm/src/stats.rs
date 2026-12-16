@@ -36,6 +36,15 @@ pub struct Stats {
     pub wal_bytes_written: u64,
     /// Point lookups.
     pub gets: u64,
+    /// Microseconds write groups and flushes spent delayed or blocked by
+    /// backpressure. A wait is added when it ends.
+    pub stall_micros: u64,
+    /// Write groups delayed because L0 had reached the slowdown trigger.
+    pub slowdowns: u64,
+    /// Write groups and flushes that had to block: for a background flush,
+    /// or (writes only) for compaction to bring L0 below the stop trigger.
+    /// Counted when the wait begins.
+    pub stops: u64,
 }
 
 impl Stats {
@@ -81,6 +90,9 @@ pub(crate) struct Counters {
     pub(crate) user_bytes_written: AtomicU64,
     pub(crate) wal_bytes_written: AtomicU64,
     pub(crate) gets: AtomicU64,
+    pub(crate) stall_micros: AtomicU64,
+    pub(crate) slowdowns: AtomicU64,
+    pub(crate) stops: AtomicU64,
 }
 
 /// Adds to a counter. They are independent tallies, so order does not matter.
@@ -107,6 +119,9 @@ impl Counters {
             user_bytes_written: load(&self.user_bytes_written),
             wal_bytes_written: load(&self.wal_bytes_written),
             gets: load(&self.gets),
+            stall_micros: load(&self.stall_micros),
+            slowdowns: load(&self.slowdowns),
+            stops: load(&self.stops),
         }
     }
 }

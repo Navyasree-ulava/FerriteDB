@@ -27,9 +27,16 @@
 //!   are still inserting. Followers get `Done` only after the publish, so a
 //!   writer reads its own write. Otherwise the leader inserts the merged
 //!   batch itself.
-//! * Memtable switch. Before writing its group, a leader whose memtable is
-//!   full (or a flush request with a non-empty one) switches it: it waits
-//!   while `max_write_buffer_number` memtables already exist, makes the old
+//! * Memtable switch and backpressure. Before writing its group, a leader
+//!   makes room (`DbInner::make_room`). With L0 at the slowdown trigger it
+//!   first sleeps 1 ms, once, without `state`. If its memtable is full (or
+//!   it is a flush request with a non-empty one) it needs a switch, and waits
+//!   on `done_cv` while `max_write_buffer_number` memtables already exist or,
+//!   for a write, while L0 is at the stop trigger. Such a wait always ends:
+//!   the flush thread has a memtable to flush, or (the stop trigger being at
+//!   least the compaction trigger) the compaction thread has a compaction to
+//!   pick, and both notify `done_cv` after every job, failed ones included.
+//!   The switch itself makes the old
 //!   WAL durable if it holds unsynced records, creates the new WAL and syncs
 //!   the directory (so the new WAL's name is durable before any write in it
 //!   is acknowledged), then queues the old memtable as an [`Imm`] that
@@ -84,6 +91,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ferrite_cache::{Cache, Policy};
 use ferrite_core::fs::{FileLock, FileSystem, StdFs};
@@ -145,6 +153,9 @@ struct State {
     bg_error: Option<Error>,
     flushing: bool,
     compacting: bool,
+    /// Test hook: the compaction thread picks nothing while this is set.
+    #[cfg(test)]
+    compactions_paused: bool,
     /// Id of the newest memtable written to a table.
     flushed_id: u64,
 }
@@ -190,9 +201,6 @@ pub(crate) struct DbInner {
     /// Test counter: groups whose members inserted concurrently.
     #[cfg(test)]
     pub(crate) concurrent_groups: std::sync::atomic::AtomicUsize,
-    /// Test counter: times a leader waited for room for a new memtable.
-    #[cfg(test)]
-    pub(crate) stalls: std::sync::atomic::AtomicUsize,
 }
 
 impl Db {
@@ -207,6 +215,7 @@ impl Db {
         path: impl AsRef<Path>,
         opts: Options,
     ) -> Result<Db> {
+        opts.validate()?;
         let dir = path.as_ref().to_path_buf();
         if opts.create_if_missing {
             create_dir_durably(fs.as_ref(), &dir)?;
@@ -325,6 +334,8 @@ impl Db {
                 bg_error: None,
                 flushing: false,
                 compacting: false,
+                #[cfg(test)]
+                compactions_paused: false,
                 flushed_id: 0,
             }),
             bg_cv: Condvar::new(),
@@ -339,8 +350,6 @@ impl Db {
             panic_in_follower_insert: Default::default(),
             #[cfg(test)]
             concurrent_groups: Default::default(),
-            #[cfg(test)]
-            stalls: Default::default(),
         });
         inner.delete_obsolete_files()?;
 
@@ -525,6 +534,19 @@ impl DbInner {
         self.lock_state().imms.len()
     }
 
+    /// Stops or restarts the picking of new compactions (tests only).
+    #[cfg(test)]
+    pub(crate) fn pause_compactions(&self, paused: bool) {
+        self.lock_state().compactions_paused = paused;
+        self.bg_cv.notify_all();
+    }
+
+    /// Fails the database as a background job would (tests only).
+    #[cfg(test)]
+    pub(crate) fn inject_bg_error(&self, e: Error) {
+        self.set_bg_error(&mut self.lock_state(), e);
+    }
+
     /// Whether the `Db` is being dropped (tests only).
     #[cfg(test)]
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -660,17 +682,7 @@ impl DbInner {
         let mut log = self.lock_log();
         let is_flush = members[0].is_flush;
         let mem = {
-            let mut st = self.lock_state();
-            if let Some(e) = &st.bg_error {
-                return Err(e.clone());
-            }
-            let full = st.mem.approximate_memory_usage() >= self.opts.write_buffer_size;
-            let mut switched = None;
-            if !st.mem.is_empty() && (is_flush || full) {
-                let (guard, id) = self.switch_memtable(&mut log, st)?;
-                st = guard;
-                switched = Some(id);
-            }
+            let (st, switched) = self.make_room(&mut log, is_flush)?;
             if is_flush {
                 return Ok(switched.or_else(|| st.imms.back().map(|imm| imm.id)));
             }
@@ -774,24 +786,75 @@ impl DbInner {
         Ok(None)
     }
 
+    /// Gets the database ready for a leader's group, applying backpressure,
+    /// and switches the memtable if it is full (for a flush request: if it
+    /// is not empty). Returns with `state` locked, and the id of the frozen
+    /// memtable if there was a switch. Called between groups, holding `log`.
+    ///
+    /// Only a switch can wait: a write that fits in the memtable goes ahead
+    /// even with L0 at the stop trigger. A flush request is never slowed or
+    /// stopped by L0; it waits only for room in the immutable queue, which
+    /// needs nothing but the flush thread.
+    fn make_room<'a>(
+        &'a self,
+        log: &mut LogState,
+        is_flush: bool,
+    ) -> Result<(MutexGuard<'a, State>, Option<u64>)> {
+        let max_memtables = self.opts.max_write_buffer_number.max(2);
+        let mut may_delay = !is_flush;
+        let mut stopped_at: Option<Instant> = None;
+        let mut st = self.lock_state();
+        let switch = loop {
+            if let Some(e) = &st.bg_error {
+                break Err(e.clone());
+            }
+            let level0 = st.versions.current().files[0].len();
+            if may_delay && level0 >= self.opts.level0_slowdown_writes_trigger {
+                may_delay = false;
+                drop(st);
+                add(&self.counters.slowdowns, 1);
+                let start = Instant::now();
+                std::thread::sleep(SLOWDOWN_DELAY);
+                add(&self.counters.stall_micros, micros_since(start));
+                st = self.lock_state();
+                continue;
+            }
+            let full = st.mem.approximate_memory_usage() >= self.opts.write_buffer_size;
+            if st.mem.is_empty() || !(is_flush || full) {
+                break Ok(false);
+            }
+            let queue_full = st.imms.len() + 1 >= max_memtables;
+            let level0_full = !is_flush && level0 >= self.opts.level0_stop_writes_trigger;
+            if !(queue_full || level0_full) {
+                break Ok(true);
+            }
+            // Checked and waited for under one hold of `state`, so the
+            // notification that follows any change to either cannot be missed.
+            if stopped_at.is_none() {
+                stopped_at = Some(Instant::now());
+                add(&self.counters.stops, 1);
+            }
+            st = self.wait_done(st);
+        };
+        if let Some(start) = stopped_at {
+            add(&self.counters.stall_micros, micros_since(start));
+        }
+        if !switch? {
+            return Ok((st, None));
+        }
+        let (st, id) = self.switch_memtable(log, st)?;
+        Ok((st, Some(id)))
+    }
+
     /// Freezes the active memtable and starts a new one with a new WAL.
-    /// Called by a leader between groups, holding `log` (and `st`); waits
-    /// first while the memtable limit is reached. Returns the frozen
-    /// memtable's id with `state` locked again.
+    /// Called by [`make_room`](Self::make_room), which has checked that there
+    /// is room for another memtable. Returns the frozen memtable's id with
+    /// `state` locked again.
     fn switch_memtable<'a>(
         &'a self,
         log: &mut LogState,
         mut st: MutexGuard<'a, State>,
     ) -> Result<(MutexGuard<'a, State>, u64)> {
-        let max = self.opts.max_write_buffer_number.max(2);
-        while st.imms.len() + 1 >= max && st.bg_error.is_none() {
-            #[cfg(test)]
-            self.stalls.fetch_add(1, Ordering::SeqCst);
-            st = self.wait_done(st);
-        }
-        if let Some(e) = &st.bg_error {
-            return Err(e.clone());
-        }
         let number = st.versions.new_file_number();
         drop(st);
 
@@ -943,7 +1006,11 @@ impl DbInner {
                 if self.shutting_down() {
                     return;
                 }
-                if st.bg_error.is_none() {
+                #[cfg(test)]
+                let paused = st.compactions_paused;
+                #[cfg(not(test))]
+                let paused = false;
+                if st.bg_error.is_none() && !paused {
                     // A temporary: holding the version would keep the files
                     // it lists from being deleted.
                     let picked =
@@ -1128,6 +1195,13 @@ impl DbInner {
         }
         Ok(None)
     }
+}
+
+/// How long a write group sleeps while L0 is at the slowdown trigger.
+const SLOWDOWN_DELAY: Duration = Duration::from_millis(1);
+
+fn micros_since(start: Instant) -> u64 {
+    start.elapsed().as_micros() as u64
 }
 
 /// Most bytes of batches committed as one group (LevelDB's limit).

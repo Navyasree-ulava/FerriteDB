@@ -82,9 +82,26 @@ survive a crash that loses an earlier one's acknowledged records. A
 background thread then flushes the immutable memtable to an L0 SSTable. At
 most `max_write_buffer_number` memtables (default 2: the active one and one
 being flushed) exist; a leader that needs another waits for a flush, which
-bounds memory. Slowing and stopping writers when L0 grows (**write stalls**)
-comes next; Phase 5 replaces abrupt stalls with smooth rate limiting to
-protect p99 write latency.
+bounds memory.
+
+**Write stalls** keep writers from outrunning compaction as well. Before
+writing its group, the leader makes room, as in LevelDB:
+
+1. If a background error is set, the group fails.
+2. If L0 has `level0_slowdown_writes_trigger` files (default 8), the leader
+   sleeps 1 ms, at most once per group and without the state lock.
+3. If the memtable has room, the group proceeds, whatever the size of L0.
+4. If `max_write_buffer_number` memtables exist, or L0 has
+   `level0_stop_writes_trigger` files (default 12), the leader waits for a
+   flush or compaction to finish and starts over.
+5. Otherwise it switches the memtable.
+
+`Db::flush` skips the slowdown and the L0 stop and waits only for room for
+another memtable, so explicit flushes can take L0 past the stop trigger. (A
+flush is a queue entry, so one that arrives behind a stopped write still
+waits for that write.) `Stats` counts `slowdowns`, `stops` and the time spent
+in both as `stall_micros`. Phase 5 replaces abrupt stalls with smooth rate
+limiting to protect p99 write latency.
 
 `Db::flush` switches a non-empty memtable through the write queue and waits
 until it and every older immutable memtable are in L0 and the MANIFEST. It
@@ -267,6 +284,15 @@ They take only the `state` lock and release it for all table I/O.
   only its SuperVersion and the table cache, so an iterator that outlives
   its `Db` does not keep the database locked (but a database reopened
   meanwhile may delete files it still reads).
+
+**Why a stalled leader always wakes.** It tests its condition and starts
+waiting under one hold of `state`, and every change that can end the wait
+(a flush, a compaction including a trivial move, a background error) is made
+under `state` and followed by a notification. There is always a job that can
+make that change: a full immutable queue is work for the flush thread, and
+options are validated so that the stop trigger is at least the compaction
+trigger (and at least 1), so L0 at the stop trigger is work for the compaction
+thread. Neither thread needs the `log` lock the leader holds.
 
 Lock order: the write queue is a leaf; otherwise `log`, then `state`, then
 leaf locks (table cache, block cache shards, the file system's own). Nothing

@@ -48,6 +48,22 @@ pub struct Options {
     pub block_cache_bytes: usize,
     /// Number of L0 files that triggers compacting them into L1.
     pub level0_file_compaction_trigger: usize,
+    /// Number of L0 files at which writes are slowed down, to give
+    /// compaction a chance to catch up: each write group sleeps 1 ms once
+    /// before it commits.
+    ///
+    /// Opening a database requires `level0_file_compaction_trigger <=
+    /// level0_slowdown_writes_trigger <= level0_stop_writes_trigger`, so
+    /// raising the compaction trigger past a default means raising these
+    /// too. `usize::MAX` turns a trigger off.
+    pub level0_slowdown_writes_trigger: usize,
+    /// Number of L0 files at which a full memtable is no longer switched:
+    /// writes wait until compaction has brought L0 below this. Writes that
+    /// still fit in the memtable proceed, and so does `Db::flush`, so L0 can
+    /// grow past this by explicit flushes and by memtables that were already
+    /// waiting to be flushed. Must be at least 1 and at least
+    /// `level0_slowdown_writes_trigger`.
+    pub level0_stop_writes_trigger: usize,
     /// Size limit of L1 in bytes.
     pub max_bytes_for_level_base: u64,
     /// How many times larger each level below L1 may be than the one above.
@@ -66,6 +82,25 @@ pub struct Options {
     pub concurrent_memtable_writes: bool,
 }
 
+impl Options {
+    /// Rejects combinations of options the engine cannot run with.
+    pub(crate) fn validate(&self) -> ferrite_core::Result<()> {
+        let (compact, slowdown, stop) = (
+            self.level0_file_compaction_trigger,
+            self.level0_slowdown_writes_trigger,
+            self.level0_stop_writes_trigger,
+        );
+        // A stop that no compaction is due to clear would block for ever.
+        if compact > slowdown || slowdown > stop || stop == 0 {
+            return Err(ferrite_core::Error::invalid_argument(format!(
+                "L0 triggers must satisfy compaction ({compact}) <= slowdown ({slowdown}) \
+                 <= stop ({stop}), with stop at least 1"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -78,6 +113,8 @@ impl Default for Options {
             bloom_bits_per_key: 10,
             block_cache_bytes: 64 * 1024 * 1024,
             level0_file_compaction_trigger: 4,
+            level0_slowdown_writes_trigger: 8,
+            level0_stop_writes_trigger: 12,
             max_bytes_for_level_base: 256 * 1024 * 1024,
             level_size_multiplier: 10,
             target_file_size: 32 * 1024 * 1024,
