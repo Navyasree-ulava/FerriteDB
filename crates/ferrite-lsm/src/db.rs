@@ -751,17 +751,19 @@ impl DbInner {
     /// flush request, returns the memtable id to wait for, if any.
     fn join_queue(&self, writer: Writer) -> Result<Option<u64>> {
         let writer = Arc::new(writer);
-        let is_leader = {
+        let pos = {
             let mut q = self.lock_queue();
             q.push_back(Arc::clone(&writer));
-            q.len() == 1
+            q.len()
         };
-        if !is_leader {
-            // Blocked time only: the insert between two waits is left out.
+        if pos != 1 {
+            let spin = should_spin(writer.durability, pos);
+            // Waiting time only (spinning included): the insert between two
+            // waits is left out.
             let mut waited = Duration::ZERO;
             loop {
                 let start = Instant::now();
-                let wakeup = writer.wait();
+                let wakeup = writer.wait(spin);
                 waited += start.elapsed();
                 match wakeup {
                     // A leader committed our batch.
@@ -1808,6 +1810,10 @@ struct Writer {
     size: usize,
     durability: Durability,
     slot: Mutex<Slot>,
+    /// Written only with `slot` held: true exactly when `slot` is not
+    /// `Waiting`. Lets [`wait`](Writer::wait) spin without the lock; it is
+    /// only a hint, the slot itself is always read under the lock.
+    posted: AtomicBool,
     wake: Condvar,
     /// Test hook: [`COMMIT_TAG`] when the writer was created.
     #[cfg(test)]
@@ -1823,6 +1829,7 @@ impl Writer {
             check: None,
             durability,
             slot: Mutex::new(Slot::Waiting),
+            posted: AtomicBool::new(false),
             wake: Condvar::new(),
             #[cfg(test)]
             tag: COMMIT_TAG.get(),
@@ -1846,22 +1853,89 @@ impl Writer {
 
     /// Blocks until this writer has become the leader, has an insert to do
     /// for its leader, or has been committed by its leader.
-    fn wait(&self) -> Wakeup {
+    ///
+    /// A buffered group takes some microseconds, about what it costs to park
+    /// and wake a thread, so with `spin` set the writer first polls
+    /// `posted` for up to [`SPIN_FOR`] and then yields [`YIELDS`] times
+    /// before it parks on the condvar. The spin only decides when to take
+    /// the lock: the slot is read under it and the park loop rechecks it, so
+    /// the spin cannot lose a wakeup. See [`should_spin`] for when to spin.
+    fn wait(&self, spin: bool) -> Wakeup {
+        #[cfg(not(loom))]
+        if spin {
+            self.spin_until_posted();
+        }
+        #[cfg(loom)]
+        let _ = spin;
         let mut slot = self.slot_lock();
         loop {
-            match std::mem::replace(&mut *slot, Slot::Waiting) {
-                Slot::Waiting => slot = self.wake.wait(slot).unwrap_or_else(|e| e.into_inner()),
-                Slot::Leader => return Wakeup::Leader,
-                Slot::Insert(task) => return Wakeup::Insert(task),
-                Slot::Done(result) => return Wakeup::Done(result),
+            let wakeup = match std::mem::replace(&mut *slot, Slot::Waiting) {
+                Slot::Waiting => {
+                    slot = self.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                Slot::Leader => Wakeup::Leader,
+                Slot::Insert(task) => Wakeup::Insert(task),
+                Slot::Done(result) => Wakeup::Done(result),
+            };
+            self.posted.store(false, Ordering::Relaxed);
+            return wakeup;
+        }
+    }
+
+    /// Returns once `posted` is set or the spin and yield budget is spent.
+    #[cfg(not(loom))]
+    fn spin_until_posted(&self) {
+        let start = Instant::now();
+        loop {
+            for _ in 0..64 {
+                if self.posted.load(Ordering::Acquire) {
+                    return;
+                }
+                std::hint::spin_loop();
             }
+            if start.elapsed() >= SPIN_FOR {
+                break;
+            }
+        }
+        for _ in 0..YIELDS {
+            if self.posted.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::yield_now();
         }
     }
 
     fn set(&self, state: Slot) {
-        *self.slot_lock() = state;
+        {
+            let mut slot = self.slot_lock();
+            *slot = state;
+            self.posted.store(true, Ordering::Release);
+        }
         self.wake.notify_one();
     }
+}
+
+/// How long a follower polls before it yields; see [`Writer::wait`]. About
+/// one buffered group, so a synced group costs a waiter little extra CPU.
+#[cfg(not(loom))]
+const SPIN_FOR: Duration = Duration::from_micros(20);
+
+/// How many times a follower yields after spinning, before it parks.
+#[cfg(not(loom))]
+const YIELDS: u32 = 8;
+
+/// Whether a writer queued at 1-based position `pos` should spin in
+/// [`Writer::wait`]. Not for synced writes (their group waits milliseconds
+/// on the disk), and not when the spinners would outnumber the cores, which
+/// covers a single-core machine: a spinner there would only delay the
+/// leader it waits for.
+fn should_spin(durability: Durability, pos: usize) -> bool {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cores = *CORES.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    durability != Durability::Sync && pos <= cores
 }
 
 /// A leader's group: the first `members.len()` writers in the queue, the
@@ -2098,4 +2172,35 @@ fn write_level0_table(
             let _ = fs.remove_file(blob_path);
         }
     })
+}
+
+#[cfg(all(test, not(loom)))]
+mod writer_wait_tests {
+    use super::*;
+
+    /// A slot set while the waiter spins, and one set long after the spin
+    /// budget (so the waiter has parked), both wake it, and `posted` is
+    /// cleared after each so the next wait does not return early.
+    #[test]
+    fn spinning_and_parked_waiters_both_wake() {
+        for delay_ms in [0, 50] {
+            let w = Arc::new(Writer::new(None, Durability::Buffered));
+            let (took, taken) = std::sync::mpsc::channel();
+            let setter = {
+                let w = Arc::clone(&w);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    w.set(Slot::Leader);
+                    taken.recv().unwrap();
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    w.set(Slot::Done(Ok(())));
+                })
+            };
+            assert!(matches!(w.wait(true), Wakeup::Leader));
+            took.send(()).unwrap();
+            assert!(matches!(w.wait(true), Wakeup::Done(Ok(()))));
+            assert!(!w.posted.load(Ordering::Relaxed));
+            setter.join().unwrap();
+        }
+    }
 }
