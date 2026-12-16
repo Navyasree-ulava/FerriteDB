@@ -34,6 +34,11 @@ pub struct Options {
     pub durability: Durability,
     /// Memtable size that triggers a flush to L0, in bytes.
     pub write_buffer_size: usize,
+    /// Most memtables kept in memory: the active one plus immutable ones
+    /// waiting for the background flush. A writer that needs a new memtable
+    /// when this many exist waits for a flush to finish. Values below 2 are
+    /// treated as 2.
+    pub max_write_buffer_number: usize,
     /// Target uncompressed SSTable data block size, in bytes.
     pub block_size: usize,
     /// Bloom filter bits per key; 0 disables filters. 10 gives about a 1%
@@ -68,6 +73,7 @@ impl Default for Options {
             error_if_exists: false,
             durability: Durability::Sync,
             write_buffer_size: 64 * 1024 * 1024,
+            max_write_buffer_number: 2,
             block_size: 4 * 1024,
             bloom_bits_per_key: 10,
             block_cache_bytes: 64 * 1024 * 1024,

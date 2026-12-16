@@ -7,6 +7,12 @@
 //! The recovered state must equal the state after some prefix of the writes
 //! (so batches are atomic and order is preserved), and that prefix must
 //! include every write acknowledged as durable.
+//!
+//! Flushes and compactions run on background threads, so their syncs
+//! interleave with the WAL syncs differently from run to run: a sync point
+//! may fall in a different operation each time, and `total_syncs` is an
+//! estimate (points past the end of a run just complete it). The check
+//! itself is exact for every run.
 
 mod common;
 

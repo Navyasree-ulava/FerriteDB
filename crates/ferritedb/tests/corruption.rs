@@ -60,6 +60,9 @@ fn build() -> (Image, Model) {
             db.put(key(i), value(i)).unwrap();
             if i + 1 == TABLE_KEYS / 2 || i + 1 == TABLE_KEYS {
                 db.flush().unwrap();
+                // Compaction runs in the background; wait so that the image
+                // is the same every run.
+                db.wait_for_compactions().unwrap();
             }
         }
     }

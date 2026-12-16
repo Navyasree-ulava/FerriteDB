@@ -8,9 +8,11 @@
 //!   replay the MANIFEST, then replay WAL files newer than the last flush.
 //! * **Phase 2:** leveled compaction, tombstone garbage collection, merging
 //!   iterators across memtables and levels, write-amplification accounting.
-//! * **Phase 3:** a `SuperVersion` (memtable + immutable memtables + current
-//!   version) published with an atomic pointer swap so reads never take the
-//!   write lock; background flush/compaction threads; write stalls.
+//! * **Phase 3 (in progress):** a `SuperVersion` (memtable + immutable
+//!   memtables + current version) published with an atomic pointer swap so
+//!   reads never take a lock; group commit; one background flush thread and
+//!   one background compaction thread (see the `db` module docs for the
+//!   locking and shutdown rules); write stalls still to come.
 //! * **Phase 4:** snapshots that pin a sequence number and keep the versions
 //!   they can see alive through compaction.
 
@@ -30,6 +32,8 @@ mod table_cache;
 pub mod version_edit;
 pub mod version_set;
 
+#[cfg(test)]
+mod background_tests;
 #[cfg(test)]
 mod concurrent_insert_tests;
 #[cfg(test)]

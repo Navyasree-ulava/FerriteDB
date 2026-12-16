@@ -144,13 +144,23 @@ impl Compaction {
     }
 }
 
+/// Input entries merged between checks of [`Outputs::stop`].
+const STOP_CHECK_INTERVAL: usize = 4096;
+
 /// Writes the sorted output of a compaction, starting a new file whenever the
 /// current one reaches the target size.
 pub(crate) struct Outputs<'a> {
     pub(crate) fs: &'a dyn FileSystem,
     pub(crate) dir: &'a Path,
     pub(crate) opts: &'a Options,
+    /// Reserves a number for the next output file. It must protect the
+    /// number from obsolete-file cleanup before returning, because the file
+    /// is created right after.
     pub(crate) new_file_number: &'a mut dyn FnMut() -> u64,
+    /// Polled before each output file and every [`STOP_CHECK_INTERVAL`]
+    /// input entries; once it returns true the merge fails and its outputs
+    /// are removed.
+    pub(crate) stop: &'a dyn Fn() -> bool,
 }
 
 impl Outputs<'_> {
@@ -198,7 +208,12 @@ impl Outputs<'_> {
         let mut open: Option<(u64, TableBuilder)> = None;
         // The user key whose newest version has been dealt with.
         let mut last_user_key: Option<Vec<u8>> = None;
+        let mut seen = 0usize;
         while input.valid() {
+            seen += 1;
+            if seen.is_multiple_of(STOP_CHECK_INTERVAL) && (self.stop)() {
+                return Err(cancelled());
+            }
             let parsed = ParsedInternalKey::parse(input.key())
                 .ok_or_else(|| Error::corruption("malformed key during compaction"))?;
             // Versions of a key arrive newest first; the rest are obsolete.
@@ -221,6 +236,9 @@ impl Outputs<'_> {
                 outputs.push(finish(number, builder)?);
             }
             if open.is_none() {
+                if (self.stop)() {
+                    return Err(cancelled());
+                }
                 let number = (self.new_file_number)();
                 let file = self.fs.create(&self.path(number))?;
                 created.push(number);
@@ -236,6 +254,10 @@ impl Outputs<'_> {
         }
         Ok(outputs)
     }
+}
+
+fn cancelled() -> Error {
+    Error::from(std::io::Error::other("compaction cancelled by shutdown"))
 }
 
 /// Finishes a table and describes it for the MANIFEST.

@@ -56,6 +56,21 @@ follower's insert before the leader's publish; a `should_panic` model that
 publishes without waiting shows the check can fail, and another checks that
 a failed follower keeps the group unpublished.
 
+There is no loom model of the memtable switch and background flush
+handshake: it lives in `DbInner`, interleaved with file I/O on `std`
+primitives, and a model would check a copy rather than the engine's code.
+Instead `ferrite-lsm/src/background_tests.rs` drives it deterministically
+with a file system that holds a table write until the test releases it:
+writers stall while the immutable queue is full and resume; a flush or
+compaction output survives an obsolete-file cleanup run while it is
+pending; dropping the database while a flush is blocked waits for it and
+then reopens cleanly; three immutable memtables are replayed after a crash
+(the flush must record the next memtable's WAL); a failed table write wakes
+a stalled writer and fails later writes; and shutdown cancels a long
+compaction within a bounded amount of work. Each of these was checked to
+fail when the corresponding protection is removed. The held write times out
+after 30 s, so a failing assertion cannot hang the test in `Db::drop`.
+
 Long-running randomized tests (crash loops, big proptest case counts) run
 behind `--ignored` or an environment variable so `cargo test` stays fast;
 CI runs them on a schedule.

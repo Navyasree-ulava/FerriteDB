@@ -269,7 +269,7 @@ fn run_behind_blocked_sync_then(
             .enumerate()
             .map(|(i, &d)| {
                 let h = s.spawn(move || put_with(db, &format!("f{i}"), d));
-                wait_for("the follower to queue", || db.queue_len() == i + 2);
+                wait_for("the follower to queue", || db.inner.queue_len() == i + 2);
                 h
             })
             .collect();
@@ -295,7 +295,7 @@ fn nine_writers_need_two_syncs() {
     for i in 0..8 {
         assert_eq!(db.get(format!("f{i}")).unwrap().as_deref(), Some(&b"v"[..]));
     }
-    assert_eq!(db.queue_len(), 0);
+    assert_eq!(db.inner.queue_len(), 0);
 }
 
 #[test]
@@ -334,11 +334,11 @@ fn a_flush_request_ends_a_group() {
         let leader = s.spawn(|| put_with(&db, "leader", Durability::Sync));
         gate.wait_until_blocked();
         let a = s.spawn(|| put_with(&db, "a", Durability::Sync));
-        wait_for("a to queue", || db.queue_len() == 2);
+        wait_for("a to queue", || db.inner.queue_len() == 2);
         let flush = s.spawn(|| db.flush());
-        wait_for("the flush to queue", || db.queue_len() == 3);
+        wait_for("the flush to queue", || db.inner.queue_len() == 3);
         let b = s.spawn(|| put_with(&db, "b", Durability::Sync));
-        wait_for("b to queue", || db.queue_len() == 4);
+        wait_for("b to queue", || db.inner.queue_len() == 4);
         gate.release();
         for h in [leader, a, flush, b] {
             h.join().unwrap().unwrap();
@@ -377,7 +377,7 @@ fn a_wal_error_fails_the_whole_group_and_later_writes() {
     for i in 0..8 {
         assert_eq!(db.get(format!("f{i}")).unwrap(), None);
     }
-    assert_eq!(db.queue_len(), 0);
+    assert_eq!(db.inner.queue_len(), 0);
 }
 
 #[test]
@@ -394,7 +394,7 @@ fn a_panicking_leader_hands_leadership_on_and_fails_its_group() {
         let e = r.as_ref().unwrap_err();
         assert!(e.to_string().contains("panicked"), "{e}");
     }
-    assert_eq!(db.queue_len(), 0);
+    assert_eq!(db.inner.queue_len(), 0);
     // The panic may have left part of the group behind, so writes stop.
     assert!(db.put("later", "v").is_err());
     assert_eq!(db.get("leader").unwrap().as_deref(), Some(&b"v"[..]));
@@ -404,9 +404,11 @@ fn a_panicking_leader_hands_leadership_on_and_fails_its_group() {
 fn a_panicking_follower_insert_fails_the_group_without_publishing_it() {
     let (_mem, gate, db) = open_gated(Options::default());
     let results = run_behind_blocked_sync_then(&db, &gate, &[Durability::Sync; 8], || {
-        db.panic_in_follower_insert.store(true, Ordering::SeqCst);
+        db.inner
+            .panic_in_follower_insert
+            .store(true, Ordering::SeqCst);
     });
-    assert_eq!(db.concurrent_groups.load(Ordering::SeqCst), 1);
+    assert_eq!(db.inner.concurrent_groups.load(Ordering::SeqCst), 1);
     // The first follower led the second group and inserted its own batch;
     // the seven behind it panicked half-way through theirs. The leader did
     // not hang: it got an error, and so did nobody else (they panicked).
@@ -414,15 +416,17 @@ fn a_panicking_follower_insert_fails_the_group_without_publishing_it() {
     assert_eq!(panicked, 7);
     let e = results[0].as_ref().unwrap().as_ref().unwrap_err();
     assert!(e.to_string().contains("failed while inserting"), "{e}");
-    assert_eq!(db.queue_len(), 0);
+    assert_eq!(db.inner.queue_len(), 0);
     // Nothing of the group became visible, though parts are in the memtable.
-    assert_eq!(db.super_version().1.get(), 1);
+    assert_eq!(db.inner.super_version().1.get(), 1);
     for i in 0..8 {
         assert_eq!(db.get(format!("f{i}")).unwrap(), None, "f{i}");
     }
     assert_eq!(db.scan::<&str>(..).unwrap().count(), 1);
     // And the database refuses writes from now on.
-    db.panic_in_follower_insert.store(false, Ordering::SeqCst);
+    db.inner
+        .panic_in_follower_insert
+        .store(false, Ordering::SeqCst);
     let e = db.put("later", "v").unwrap_err();
     assert!(e.to_string().contains("failed while inserting"), "{e}");
     assert!(db.flush().is_err());
@@ -444,14 +448,14 @@ fn concurrent_memtable_writes_off_gives_the_same_results() {
         ];
         let results = run_behind_blocked_sync(&db, &gate, &followers);
         assert!(results.iter().all(Result::is_ok), "{results:?}");
-        let groups = db.concurrent_groups.load(Ordering::SeqCst);
+        let groups = db.inner.concurrent_groups.load(Ordering::SeqCst);
         assert_eq!(groups, usize::from(concurrent));
         let records: Vec<Vec<u8>> = wal_records(&mem)
             .iter()
             .map(|r| r.encoded().to_vec())
             .collect();
         let contents: Vec<_> = db.scan::<&str>(..).unwrap().map(Result::unwrap).collect();
-        (records, contents, db.super_version().1)
+        (records, contents, db.inner.super_version().1)
     };
     let on = run(true);
     let off = run(false);
@@ -493,7 +497,7 @@ fn concurrent_writers_get_contiguous_sequence_numbers_and_survive_a_crash() {
             }
         });
         let total = (THREADS * PER_THREAD * 2) as u64;
-        assert_eq!(db.super_version().1.get(), total);
+        assert_eq!(db.inner.super_version().1.get(), total);
 
         // The records hold every entry exactly once, numbered without gaps.
         let records = wal_records(&fs);

@@ -68,8 +68,7 @@ use loom::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct SuperVersion {
     /// The memtable that takes writes.
     pub(crate) mem: Arc<MemTable>,
-    /// Frozen memtables waiting to be flushed, newest first (at most one
-    /// until flush moves to a background thread).
+    /// Frozen memtables waiting to be flushed, newest first.
     pub(crate) imms: Vec<Arc<MemTable>>,
     /// The table files.
     pub(crate) version: Arc<Version>,
@@ -152,6 +151,12 @@ impl<T> Published<T> {
     /// memtable of the current SuperVersion.
     pub(crate) fn publish_seq(&self, seq: u64) {
         self.visible_seq.store(seq, Ordering::Release);
+    }
+
+    /// The visible sequence number, without a SuperVersion (for recording
+    /// in the MANIFEST, not for reads).
+    pub(crate) fn visible_seq(&self) -> u64 {
+        self.visible_seq.load(Ordering::Acquire)
     }
 
     /// Installs a new SuperVersion. Its immutable parts must hold no entry

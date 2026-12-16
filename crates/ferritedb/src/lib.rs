@@ -15,8 +15,8 @@
 //! # }
 //! ```
 //!
-//! Status: Phase 2 (writes are serialized, flushes and compactions run
-//! inside the writing call, no snapshot API yet). See `docs/ROADMAP.md`.
+//! Status: Phase 3 in progress (group commit, flushes and compactions on
+//! background threads, no snapshot API yet). See `docs/ROADMAP.md`.
 
 pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};

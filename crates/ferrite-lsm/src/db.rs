@@ -1,4 +1,5 @@
-//! The database: write path, flush, compaction, point reads and recovery.
+//! The database: write path, background flush and compaction, point reads
+//! and recovery.
 //!
 //! # Concurrency model
 //!
@@ -6,7 +7,7 @@
 //!   `queue`; the writer at the front is the leader. The leader takes the
 //!   writers queued behind it (up to 1 MiB, less for a small leader batch;
 //!   a writer asking for stronger durability than the leader, or a flush,
-//!   ends the group), and under the `state` lock writes them as one merged
+//!   ends the group), and under the `log` lock writes them as one merged
 //!   batch: one WAL record, one sync or flush. It then pops the group, hands
 //!   every member the result and wakes the next leader. A drop guard does
 //!   that last step on every path, including a panic, so leadership is never
@@ -18,31 +19,71 @@
 //!   follower an `Arc` to the memtable and the sequence number of its first
 //!   entry (numbered as in the merged record), inserts its own batch, and
 //!   waits on a [`Latch`] until every follower has inserted and counted it
-//!   down. Only then does it publish the group's last sequence number and,
-//!   if the memtable is full, flush. A follower that panics counts down
-//!   through a drop guard and marks the latch failed; the leader then sets
-//!   `bg_error` and publishes nothing, so no reader sees part of a group.
-//!   The `Group` guard also waits on the latch, so a panicking leader cannot
-//!   hand on leadership while followers are still inserting. Followers get
-//!   `Done` only after the publish, so a writer reads its own write.
-//!   Otherwise the leader inserts the merged batch itself.
-//! * Flushes and compactions run inline in the leader when the memtable
-//!   fills, under the `state` lock.
+//!   down. Only then does it publish the group's last sequence number. A
+//!   follower that panics counts down through a drop guard and marks the
+//!   latch failed; the leader then sets `bg_error` and publishes nothing, so
+//!   no reader sees part of a group. The `Group` guard also waits on the
+//!   latch, so a panicking leader cannot hand on leadership while followers
+//!   are still inserting. Followers get `Done` only after the publish, so a
+//!   writer reads its own write. Otherwise the leader inserts the merged
+//!   batch itself.
+//! * Memtable switch. Before writing its group, a leader whose memtable is
+//!   full (or a flush request with a non-empty one) switches it: it waits
+//!   while `max_write_buffer_number` memtables already exist, makes the old
+//!   WAL durable if it holds unsynced records, creates the new WAL and syncs
+//!   the directory (so the new WAL's name is durable before any write in it
+//!   is acknowledged), then queues the old memtable as an [`Imm`] that
+//!   remembers the new WAL's number, installs a new SuperVersion and wakes
+//!   the flush thread. All of this happens between groups, under `log`, so
+//!   no follower is inserting into the memtable being frozen.
+//! * Background work runs on two threads, `ferrite-flush` and
+//!   `ferrite-compact`, which take only the `state` lock and release it for
+//!   all table I/O. The flush thread writes immutable memtables to L0
+//!   oldest first, one at a time, so L0 order is file number order; each
+//!   flush records the WAL of the *next* memtable as the MANIFEST's log
+//!   number. The compaction thread picks under `state`, merges without it
+//!   and applies under it again. Only the compaction thread removes files
+//!   from a version, and a flush only adds L0 files, so the inputs of a
+//!   picked compaction stay valid while it runs.
+//! * New files are protected from obsolete-file cleanup by `pending_outputs`:
+//!   a table's number is recorded there (under `state`) before the file is
+//!   created and removed when the edit naming it is applied. Cleanup lists
+//!   the directory under `state`, so every file it sees was allocated before
+//!   and is pending, live or truly obsolete; it deletes outside the lock.
+//! * Errors from a flush, compaction or WAL write set `bg_error`; panics on a
+//!   background thread do too, through a drop guard. Setting it wakes every
+//!   waiter (stalled leaders, `flush`, `wait_for_compactions`), all of which
+//!   wait on `done_cv` and check `bg_error`.
+//! * Shutdown: dropping [`Db`] sets `shutting_down`, wakes both condition
+//!   variables and joins both threads before the `LOCK` file is released. A
+//!   flush in progress completes; a compaction in progress stops at its next
+//!   output file or within ~4096 entries and deletes its partial outputs.
+//!   Background threads hold `Arc<DbInner>`, never the [`Db`] handle that
+//!   owns the lock, and iterators hold only their SuperVersion and the table
+//!   cache, so nothing keeps the database locked after `Db` is dropped.
 //! * Lock order: `queue` is a leaf, never held while taking another lock
 //!   (other than a queued writer's own slot) or doing I/O, and never taken
-//!   while holding `state`. Leaders take them one after the other.
+//!   while holding `log` or `state`. Otherwise `log`, then `state`, then
+//!   leaf locks (table cache, block cache shards, the file system's own).
+//!   Only a leader takes `log`; nothing takes `log` while holding `state`. A
+//!   stalled leader waits on `done_cv` holding `log`, which is safe because
+//!   the background threads never need it.
 //! * Reads never take a lock. They load the current [`SuperVersion`]
 //!   (memtable, immutable memtables, version) from an atomically swapped
-//!   pointer, then the visible sequence number. The order, and the invariant writers keep
-//!   so that it is enough, are explained in [`crate::super_version`].
+//!   pointer, then the visible sequence number. The order, and the invariant
+//!   writers keep so that it is enough, are explained in
+//!   [`crate::super_version`]. Every SuperVersion is installed under `state`.
 //! * A group's inserts all happen before the leader stores the visible
 //!   sequence number with `Release` (the latch's `Release` decrement and
-//!   `Acquire` wait order followers' inserts); flush and compaction install a
-//!   new SuperVersion only after the data in it is visible.
+//!   `Acquire` wait order followers' inserts); a memtable is frozen only
+//!   between groups, and flush and compaction install a new SuperVersion
+//!   only after the data in it is visible.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use ferrite_cache::{Cache, Policy};
 use ferrite_core::fs::{FileLock, FileSystem, StdFs};
@@ -61,41 +102,97 @@ use crate::stats::{Counters, Stats, add};
 use crate::super_version::{Guard, Published, SuperVersion};
 use crate::table_cache::TableCache;
 use crate::version_edit::{FileMetaData, VersionEdit};
-use crate::version_set::{Version, VersionSet};
+use crate::version_set::VersionSet;
 
-#[derive(Debug)]
-struct WriteState {
+/// A frozen memtable waiting to be flushed.
+#[derive(Debug, Clone)]
+struct Imm {
     mem: Arc<MemTable>,
+    /// Memtable ids increase with every switch; `Db::flush` waits by id.
+    id: u64,
+    /// The WAL started when this memtable was frozen. Once this memtable is
+    /// in a table, WALs numbered below it are obsolete.
+    next_log: u64,
+}
+
+/// The WAL; only the current leader holds this lock.
+#[derive(Debug)]
+struct LogState {
     wal: LogWriter,
-    versions: VersionSet,
+    /// The last sequence number assigned to a write.
     last_seq: SeqNo,
+    /// Records were flushed to the OS but not synced. Such a WAL is synced
+    /// before a newer one is started, so that a crash can never keep a later
+    /// WAL's records while losing an earlier one's.
+    unsynced: bool,
+}
+
+/// Everything the background threads share with the write path.
+#[derive(Debug)]
+struct State {
+    /// The memtable that takes writes; changed only under `log` and `state`.
+    mem: Arc<MemTable>,
+    mem_id: u64,
+    /// Immutable memtables, oldest first.
+    imms: VecDeque<Imm>,
+    versions: VersionSet,
     compact_pointers: CompactPointers,
-    /// Set after a failed WAL or MANIFEST write; the database then refuses
-    /// writes, because its on-disk state may no longer match memory.
+    /// Table files being written that no version names yet.
+    pending_outputs: HashSet<u64>,
+    /// Set after a failed WAL, table or MANIFEST write or a panic; the
+    /// database then refuses writes, because its on-disk state may no longer
+    /// match memory. Background work stops too.
     bg_error: Option<Error>,
+    flushing: bool,
+    compacting: bool,
+    /// Id of the newest memtable written to a table.
+    flushed_id: u64,
 }
 
 /// An open database. Share it between threads with `Arc<Db>`.
+///
+/// Dropping it stops the background threads (waiting for a flush in
+/// progress, cancelling a compaction) and then releases the `LOCK` file.
 #[derive(Debug)]
 pub struct Db {
+    pub(crate) inner: Arc<DbInner>,
+    flush_thread: Option<JoinHandle<()>>,
+    compact_thread: Option<JoinHandle<()>>,
+    /// Released last, after the threads have been joined.
+    _lock: FileLock,
+}
+
+/// The shared part of a [`Db`], also held by the background threads.
+#[derive(Debug)]
+pub(crate) struct DbInner {
     fs: Arc<dyn FileSystem>,
     dir: PathBuf,
     opts: Options,
     /// Writers waiting to commit; the front one is the leader. A leaf lock:
     /// never held while taking another lock or doing I/O.
     queue: Mutex<VecDeque<Arc<Writer>>>,
-    /// The WAL and everything else only the current leader changes.
-    state: Mutex<WriteState>,
+    log: Mutex<LogState>,
+    state: Mutex<State>,
+    /// Wakes the background threads: new immutable memtable, new version,
+    /// shutdown.
+    bg_cv: Condvar,
+    /// Wakes waiters: a flush or compaction finished, or `bg_error` was set.
+    done_cv: Condvar,
+    /// Set (under `state`) when the `Db` is dropped; read without the lock
+    /// by a running compaction.
+    shutting_down: AtomicBool,
     read: Published<SuperVersion>,
     pub(crate) tables: Arc<TableCache>,
     counters: Counters,
     /// Test hook: followers panic half-way through a concurrent insert.
     #[cfg(test)]
-    pub(crate) panic_in_follower_insert: std::sync::atomic::AtomicBool,
+    pub(crate) panic_in_follower_insert: AtomicBool,
     /// Test counter: groups whose members inserted concurrently.
     #[cfg(test)]
     pub(crate) concurrent_groups: std::sync::atomic::AtomicUsize,
-    _lock: FileLock,
+    /// Test counter: times a leader waited for room for a new memtable.
+    #[cfg(test)]
+    pub(crate) stalls: std::sync::atomic::AtomicUsize,
 }
 
 impl Db {
@@ -177,7 +274,8 @@ impl Db {
             }
         }
 
-        // Persist recovered data, start a fresh WAL, and record both.
+        // Persist recovered data, start a fresh WAL, and record both. This
+        // flush runs inline: the background threads start afterwards.
         let blocks = (opts.block_cache_bytes > 0)
             .then(|| Arc::new(Cache::new(opts.block_cache_bytes, Policy::S3Fifo)));
         let tables = Arc::new(TableCache::new(
@@ -209,17 +307,29 @@ impl Db {
             imms: Vec::new(),
             version: versions.current(),
         };
-        let db = Db {
+        let inner = Arc::new(DbInner {
             read: Published::new(Arc::new(sv), last_seq.get()),
             queue: Mutex::new(VecDeque::new()),
-            state: Mutex::new(WriteState {
-                mem: active,
+            log: Mutex::new(LogState {
                 wal,
-                versions,
                 last_seq,
-                compact_pointers: CompactPointers::default(),
-                bg_error: None,
+                unsynced: false,
             }),
+            state: Mutex::new(State {
+                mem: active,
+                mem_id: 1,
+                imms: VecDeque::new(),
+                versions,
+                compact_pointers: CompactPointers::default(),
+                pending_outputs: HashSet::new(),
+                bg_error: None,
+                flushing: false,
+                compacting: false,
+                flushed_id: 0,
+            }),
+            bg_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+            shutting_down: AtomicBool::new(false),
             fs,
             dir,
             opts,
@@ -229,52 +339,22 @@ impl Db {
             panic_in_follower_insert: Default::default(),
             #[cfg(test)]
             concurrent_groups: Default::default(),
+            #[cfg(test)]
+            stalls: Default::default(),
+        });
+        inner.delete_obsolete_files()?;
+
+        // From here on, dropping `db` (also on an error below) shuts down
+        // whatever threads were started.
+        let mut db = Db {
+            inner,
+            flush_thread: None,
+            compact_thread: None,
             _lock: lock,
         };
-        db.delete_obsolete_files()?;
+        db.flush_thread = Some(spawn(&db.inner, "ferrite-flush", DbInner::flush_loop)?);
+        db.compact_thread = Some(spawn(&db.inner, "ferrite-compact", DbInner::compact_loop)?);
         Ok(db)
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, WriteState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn lock_queue(&self) -> MutexGuard<'_, VecDeque<Arc<Writer>>> {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Writers in the queue, including the current leader (tests only).
-    #[cfg(test)]
-    pub(crate) fn queue_len(&self) -> usize {
-        self.lock_queue().len()
-    }
-
-    /// The current SuperVersion and the sequence number to read it at, for
-    /// a short read. See [`crate::super_version`] for the load order.
-    pub(crate) fn super_version(&self) -> (Guard<SuperVersion>, SeqNo) {
-        let (sv, seq) = self.read.load();
-        (sv, SeqNo::new(seq).expect("valid seqno"))
-    }
-
-    /// Like [`super_version`](Self::super_version), for reads that outlive
-    /// the call, such as iterators.
-    pub(crate) fn super_version_full(&self) -> (Arc<SuperVersion>, SeqNo) {
-        let (sv, seq) = self.read.load_full();
-        (sv, SeqNo::new(seq).expect("valid seqno"))
-    }
-
-    /// Installs a new SuperVersion. Everything in it must already be visible.
-    fn install_super_version(
-        &self,
-        mem: &Arc<MemTable>,
-        imms: Vec<Arc<MemTable>>,
-        version: Arc<Version>,
-    ) {
-        self.read.install(Arc::new(SuperVersion {
-            mem: Arc::clone(mem),
-            imms,
-            version,
-        }));
     }
 
     /// Sets `key` to `value` with the default durability.
@@ -293,7 +373,7 @@ impl Db {
 
     /// Applies a batch atomically with the default durability.
     pub fn write(&self, batch: &WriteBatch) -> Result<()> {
-        self.write_with(batch, self.opts.durability)
+        self.write_with(batch, self.inner.opts.durability)
     }
 
     /// Applies a batch atomically with the given durability.
@@ -301,19 +381,191 @@ impl Db {
         if batch.is_empty() {
             return Ok(());
         }
-        self.join_queue(Writer::new(Some(batch.clone()), durability))
+        self.inner
+            .join_queue(Writer::new(Some(batch.clone()), durability))
+            .map(|_| ())
     }
 
-    /// Writes the memtable to an L0 table, making all previous writes durable
-    /// regardless of the durability they were written with.
+    /// Writes the memtable (and any immutable memtables still waiting) to
+    /// L0 tables and waits until they are recorded in the MANIFEST, making
+    /// all previous writes durable regardless of the durability they were
+    /// written with. Does not wait for the compactions this may trigger;
+    /// see [`wait_for_compactions`](Self::wait_for_compactions).
     pub fn flush(&self) -> Result<()> {
-        // Through the queue, so it runs between write groups, never inside one.
-        self.join_queue(Writer::new(None, Durability::None))
+        // Through the queue, so it runs between write groups, never inside
+        // one; the wait happens after leaving the queue.
+        let target = self.inner.join_queue(Writer::new(None, Durability::None))?;
+        match target {
+            Some(id) => self.inner.wait_for_flush(id),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits until no flush or compaction is pending or running. Returns the
+    /// background error if one stops the work.
+    pub fn wait_for_compactions(&self) -> Result<()> {
+        self.inner.wait_for_compactions()
+    }
+
+    /// Reads the newest value of `key`.
+    pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
+        self.inner.get(key.as_ref())
+    }
+
+    /// Sizes and activity per level since the database was opened.
+    pub fn stats(&self) -> Stats {
+        let inner = &self.inner;
+        inner.counters.snapshot(&inner.super_version().0.version)
+    }
+
+    /// Block cache lookups that hit and that missed (diagnostics and tests).
+    pub fn block_cache_hits_and_misses(&self) -> (u64, u64) {
+        self.inner
+            .tables
+            .block_cache()
+            .map_or((0, 0), |c| c.hits_and_misses())
+    }
+
+    /// Number of live table files at each level (diagnostics and tests).
+    pub fn level_file_counts(&self) -> [usize; crate::NUM_LEVELS] {
+        let sv = self.inner.super_version().0;
+        std::array::from_fn(|level| sv.version.files[level].len())
+    }
+
+    /// Number of live table files (diagnostics and tests).
+    pub fn num_table_files(&self) -> usize {
+        self.inner.super_version().0.version.num_files()
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        {
+            // Set under the lock, so a thread that checked the flag and is
+            // about to wait cannot miss the wakeup.
+            let _st = self.inner.lock_state();
+            self.inner.shutting_down.store(true, Ordering::SeqCst);
+            self.inner.bg_cv.notify_all();
+            self.inner.done_cv.notify_all();
+        }
+        for thread in [self.flush_thread.take(), self.compact_thread.take()]
+            .into_iter()
+            .flatten()
+        {
+            // A panicked thread already recorded its panic as `bg_error`.
+            let _ = thread.join();
+        }
+        // `_lock` is dropped after this, with the threads gone.
+    }
+}
+
+/// Starts a background thread running `body` on the shared state.
+fn spawn(inner: &Arc<DbInner>, name: &str, body: fn(&DbInner)) -> Result<JoinHandle<()>> {
+    let inner = Arc::clone(inner);
+    let handle = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || body(&inner))?;
+    Ok(handle)
+}
+
+/// Records a background thread's panic as `bg_error` and wakes every
+/// waiter, so stalled writers and `flush` callers fail instead of hanging.
+struct PanicGuard<'a>(&'a DbInner);
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The panic released `state` while unwinding, if it was held.
+            let mut st = self.0.lock_state();
+            st.flushing = false;
+            st.compacting = false;
+            let e = Error::from(std::io::Error::other("a background thread panicked"));
+            self.0.set_bg_error(&mut st, e);
+        }
+    }
+}
+
+impl DbInner {
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_log(&self) -> MutexGuard<'_, LogState> {
+        self.log.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_queue(&self) -> MutexGuard<'_, VecDeque<Arc<Writer>>> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_done<'a>(&self, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.done_cv.wait(st).unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Records the first background error and wakes everyone waiting.
+    fn set_bg_error(&self, st: &mut State, e: Error) {
+        st.bg_error.get_or_insert(e);
+        self.done_cv.notify_all();
+        self.bg_cv.notify_all();
+    }
+
+    /// Writers in the queue, including the current leader (tests only).
+    #[cfg(test)]
+    pub(crate) fn queue_len(&self) -> usize {
+        self.lock_queue().len()
+    }
+
+    /// Immutable memtables waiting for (or in) a flush (tests only).
+    #[cfg(test)]
+    pub(crate) fn imm_count(&self) -> usize {
+        self.lock_state().imms.len()
+    }
+
+    /// Whether the `Db` is being dropped (tests only).
+    #[cfg(test)]
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down()
+    }
+
+    /// Runs an obsolete-file cleanup now (tests only).
+    #[cfg(test)]
+    pub(crate) fn remove_obsolete_files(&self) -> Result<()> {
+        self.delete_obsolete_files()
+    }
+
+    /// The current SuperVersion and the sequence number to read it at, for
+    /// a short read. See [`crate::super_version`] for the load order.
+    pub(crate) fn super_version(&self) -> (Guard<SuperVersion>, SeqNo) {
+        let (sv, seq) = self.read.load();
+        (sv, SeqNo::new(seq).expect("valid seqno"))
+    }
+
+    /// Like [`super_version`](Self::super_version), for reads that outlive
+    /// the call, such as iterators.
+    pub(crate) fn super_version_full(&self) -> (Arc<SuperVersion>, SeqNo) {
+        let (sv, seq) = self.read.load_full();
+        (sv, SeqNo::new(seq).expect("valid seqno"))
+    }
+
+    /// Installs a SuperVersion built from `st`. Called with `state` held, so
+    /// installs are ordered; everything in its immutable parts must already
+    /// be visible.
+    fn install_super_version(&self, st: &State) {
+        self.read.install(Arc::new(SuperVersion {
+            mem: Arc::clone(&st.mem),
+            imms: st.imms.iter().rev().map(|i| Arc::clone(&i.mem)).collect(),
+            version: st.versions.current(),
+        }));
     }
 
     /// Queues `writer` and returns once its group has been committed, leading
-    /// that group itself if it reaches the front of the queue first.
-    fn join_queue(&self, writer: Writer) -> Result<()> {
+    /// that group itself if it reaches the front of the queue first. For a
+    /// flush request, returns the memtable id to wait for, if any.
+    fn join_queue(&self, writer: Writer) -> Result<Option<u64>> {
         let writer = Arc::new(writer);
         let is_leader = {
             let mut q = self.lock_queue();
@@ -323,7 +575,8 @@ impl Db {
         if !is_leader {
             loop {
                 match writer.wait() {
-                    Wakeup::Done(result) => return result, // a leader committed our batch
+                    // A leader committed our batch.
+                    Wakeup::Done(result) => return result.map(|()| None),
                     Wakeup::Insert(task) => self.insert_as_follower(&writer, task),
                     Wakeup::Leader => break,
                 }
@@ -339,7 +592,7 @@ impl Db {
         };
         self.gather(&mut group.members);
         let result = self.commit_group(&group.members, &mut group.latch);
-        group.result = Some(result.clone());
+        group.result = Some(result.clone().map(|_| ()));
         result
     }
 
@@ -355,10 +608,7 @@ impl Db {
         };
         let batch = writer.batch_lock().take().expect("followers are writes");
         #[cfg(test)]
-        if self
-            .panic_in_follower_insert
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.panic_in_follower_insert.load(Ordering::SeqCst) {
             // Half-way: one entry in, the rest not.
             let _ = apply_entries(&task.mem, task.first, batch.iter().take(1));
             panic!("injected follower insert panic");
@@ -399,14 +649,37 @@ impl Db {
     /// then the memtable. The result applies to every member. If followers
     /// insert their own batches, `latch` is set to the latch they count down,
     /// so that the [`Group`] guard can wait for them even after a panic.
-    fn commit_group(&self, members: &[Arc<Writer>], latch: &mut Option<Arc<Latch>>) -> Result<()> {
-        let mut w = self.lock_state();
-        if let Some(e) = &w.bg_error {
-            return Err(e.clone());
-        }
-        let Some(mut batch) = members[0].batch_lock().take() else {
-            return self.flush_locked(&mut w);
+    ///
+    /// A flush request (always alone) switches a non-empty memtable and
+    /// returns the id of the newest memtable it must wait for.
+    fn commit_group(
+        &self,
+        members: &[Arc<Writer>],
+        latch: &mut Option<Arc<Latch>>,
+    ) -> Result<Option<u64>> {
+        let mut log = self.lock_log();
+        let is_flush = members[0].is_flush;
+        let mem = {
+            let mut st = self.lock_state();
+            if let Some(e) = &st.bg_error {
+                return Err(e.clone());
+            }
+            let full = st.mem.approximate_memory_usage() >= self.opts.write_buffer_size;
+            let mut switched = None;
+            if !st.mem.is_empty() && (is_flush || full) {
+                let (guard, id) = self.switch_memtable(&mut log, st)?;
+                st = guard;
+                switched = Some(id);
+            }
+            if is_flush {
+                return Ok(switched.or_else(|| st.imms.back().map(|imm| imm.id)));
+            }
+            Arc::clone(&st.mem)
         };
+        let mut batch = members[0]
+            .batch_lock()
+            .take()
+            .expect("only flush requests have no batch");
         let leader_len = batch.len();
         // Followers keep their own batches: with concurrent inserts each
         // inserts its own. The merged batch, in queue order, is the WAL record.
@@ -421,7 +694,7 @@ impl Db {
             .max_by_key(|d| strength(*d))
             .expect("group is not empty");
 
-        let first = w
+        let first = log
             .last_seq
             .next()
             .ok_or_else(|| Error::invalid_argument("sequence numbers exhausted"))?;
@@ -433,35 +706,36 @@ impl Db {
         batch.set_sequence(first);
 
         if durability != Durability::None {
-            let before = w.wal.bytes_written();
-            let logged = w
+            let before = log.wal.bytes_written();
+            let logged = log
                 .wal
                 .add_record(batch.encoded())
                 .and_then(|()| match durability {
-                    Durability::Sync => w.wal.sync(),
-                    _ => w.wal.flush(),
+                    Durability::Sync => log.wal.sync(),
+                    _ => log.wal.flush(),
                 });
             if let Err(e) = logged {
-                w.bg_error = Some(e.clone());
+                self.set_bg_error(&mut self.lock_state(), e.clone());
                 return Err(e);
             }
-            let appended = w.wal.bytes_written() - before;
+            // A sync covers everything appended before it.
+            log.unsynced = durability != Durability::Sync;
+            let appended = log.wal.bytes_written() - before;
             add(&self.counters.wal_bytes_written, appended);
         }
         if self.opts.concurrent_memtable_writes && members.len() > 1 {
             // Each member inserts its own batch on its own thread, numbered
             // as in the merged record. Followers get their own `Arc` to the
-            // memtable; it cannot be switched anyway while we hold `state`.
+            // memtable; it cannot be switched anyway while we hold `log`.
             #[cfg(test)]
-            self.concurrent_groups
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.concurrent_groups.fetch_add(1, Ordering::SeqCst);
             let group_latch = Arc::new(Latch::new());
             *latch = Some(Arc::clone(&group_latch));
             let mut next = first.get() + leader_len as u64;
             for m in &members[1..] {
                 let len = m.batch_lock().as_ref().map_or(0, WriteBatch::len);
                 let task = InsertTask {
-                    mem: Arc::clone(&w.mem),
+                    mem: Arc::clone(&mem),
                     first: SeqNo::new(next).expect("within the checked group range"),
                     latch: Arc::clone(&group_latch),
                 };
@@ -471,7 +745,7 @@ impl Db {
                 group_latch.add();
                 m.set(Slot::Insert(task));
             }
-            let leader_ok = apply_entries(&w.mem, first, batch.iter().take(leader_len)).is_ok();
+            let leader_ok = apply_entries(&mem, first, batch.iter().take(leader_len)).is_ok();
             let followers_ok = group_latch.wait();
             if !(leader_ok && followers_ok) {
                 let e = Error::from(std::io::Error::other(
@@ -479,11 +753,11 @@ impl Db {
                 ));
                 // Part of the group is in the memtable, unpublished; refuse
                 // writes as after a WAL error. Nothing is made visible.
-                w.bg_error = Some(e.clone());
+                self.set_bg_error(&mut self.lock_state(), e.clone());
                 return Err(e);
             }
         } else {
-            apply_to_memtable(&w.mem, &batch)?;
+            apply_to_memtable(&mem, &batch)?;
         }
         let user_bytes: usize = batch
             .iter()
@@ -493,140 +767,322 @@ impl Db {
             })
             .sum();
         add(&self.counters.user_bytes_written, user_bytes as u64);
-        w.last_seq = last;
+        log.last_seq = last;
         // After every member's memtable insert (the latch is at zero), so a
         // reader that sees `last` sees the whole group.
         self.read.publish_seq(last.get());
-
-        if w.mem.approximate_memory_usage() >= self.opts.write_buffer_size {
-            self.flush_locked(&mut w)?;
-        }
-        Ok(())
+        Ok(None)
     }
 
-    fn flush_locked(&self, w: &mut WriteState) -> Result<()> {
-        if w.mem.is_empty() {
-            return Ok(());
+    /// Freezes the active memtable and starts a new one with a new WAL.
+    /// Called by a leader between groups, holding `log` (and `st`); waits
+    /// first while the memtable limit is reached. Returns the frozen
+    /// memtable's id with `state` locked again.
+    fn switch_memtable<'a>(
+        &'a self,
+        log: &mut LogState,
+        mut st: MutexGuard<'a, State>,
+    ) -> Result<(MutexGuard<'a, State>, u64)> {
+        let max = self.opts.max_write_buffer_number.max(2);
+        while st.imms.len() + 1 >= max && st.bg_error.is_none() {
+            #[cfg(test)]
+            self.stalls.fetch_add(1, Ordering::SeqCst);
+            st = self.wait_done(st);
         }
-        let result = self
-            .try_flush(w)
-            .and_then(|()| self.compact_while_needed(w));
-        if let Err(e) = &result {
-            w.bg_error = Some(e.clone());
+        if let Some(e) = &st.bg_error {
+            return Err(e.clone());
         }
-        result
-    }
+        let number = st.versions.new_file_number();
+        drop(st);
 
-    fn try_flush(&self, w: &mut WriteState) -> Result<()> {
-        // 1. Freeze the memtable and start a new WAL for later writes.
-        let wal_number = w.versions.new_file_number();
-        let new_wal = LogWriter::new(self.fs.create(&self.wal_path(wal_number))?);
-        let imm = std::mem::replace(&mut w.mem, Arc::new(MemTable::new()));
-        let version = w.versions.current();
-        self.install_super_version(&w.mem, vec![Arc::clone(&imm)], version);
-
-        // 2. Write the table; make it and the new WAL's name durable.
-        let table_number = w.versions.new_file_number();
-        let meta = write_level0_table(self.fs.as_ref(), &self.dir, &self.opts, &imm, table_number)?;
-        self.fs.sync_dir(&self.dir)?;
-        add(&self.counters.levels[0].bytes_written, meta.file_size);
-
-        // 3. Commit: the table is live and older WALs are obsolete.
-        let edit = VersionEdit {
-            log_number: Some(wal_number),
-            last_sequence: Some(w.last_seq),
-            new_files: vec![(0, meta)],
-            ..VersionEdit::default()
+        // A later WAL must never be durable while an earlier one loses
+        // acknowledged records: Buffered records in the old WAL are synced
+        // before the new WAL can take a Sync write.
+        if log.unsynced {
+            if let Err(e) = log.wal.sync() {
+                self.set_bg_error(&mut self.lock_state(), e.clone());
+                return Err(e);
+            }
+            log.unsynced = false;
+        }
+        // The new WAL's name is durable before any write in it is
+        // acknowledged. Nothing has changed yet if this fails.
+        let path = self.wal_path(number);
+        let created = self
+            .fs
+            .create(&path)
+            .and_then(|file| self.fs.sync_dir(&self.dir).map(|()| file));
+        let file = match created {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = self.fs.remove_file(&path);
+                return Err(e);
+            }
         };
-        w.versions.log_and_apply(edit)?;
-        let old_wal = std::mem::replace(&mut w.wal, new_wal);
-        drop(old_wal);
-        self.install_super_version(&w.mem, Vec::new(), w.versions.current());
+        // The old WAL is complete (every group flushed or synced it).
+        log.wal = LogWriter::new(file);
 
-        // 4. Clean up. Failure here only leaves garbage for the next open.
-        let _ = self.remove_obsolete(&w.versions);
-        Ok(())
+        let mut st = self.lock_state();
+        let old = std::mem::replace(&mut st.mem, Arc::new(MemTable::new()));
+        let id = st.mem_id;
+        st.mem_id += 1;
+        st.imms.push_back(Imm {
+            mem: old,
+            id,
+            next_log: number,
+        });
+        // Every entry of the frozen memtable is visible: we are between groups.
+        self.install_super_version(&st);
+        self.bg_cv.notify_all();
+        Ok((st, id))
     }
 
-    /// Compacts until every level is within its limit.
-    fn compact_while_needed(&self, w: &mut WriteState) -> Result<()> {
+    /// Waits until memtable `id` is in a table, or a background error.
+    fn wait_for_flush(&self, id: u64) -> Result<()> {
+        let mut st = self.lock_state();
         loop {
-            // Bound to a statement so the version is released immediately;
-            // holding it would keep the replaced files from being deleted.
-            let picked = compaction::pick(&w.versions.current(), &self.opts, &w.compact_pointers);
-            let Some(c) = picked else { break };
-            self.compact(w, c)?;
+            if st.flushed_id >= id {
+                return Ok(());
+            }
+            if let Some(e) = &st.bg_error {
+                return Err(e.clone());
+            }
+            st = self.wait_done(st);
         }
-        Ok(())
     }
 
-    fn compact(&self, w: &mut WriteState, c: Compaction) -> Result<()> {
-        let into = &self.counters.levels[c.level + 1];
-        let outputs = if c.is_trivial_move() {
-            add(&into.trivial_moves, 1);
-            vec![(*c.inputs[0]).clone()]
+    fn wait_for_compactions(&self) -> Result<()> {
+        let mut st = self.lock_state();
+        loop {
+            if let Some(e) = &st.bg_error {
+                return Err(e.clone());
+            }
+            let idle = st.imms.is_empty()
+                && !st.flushing
+                && !st.compacting
+                && compaction::pick(&st.versions.current(), &self.opts, &st.compact_pointers)
+                    .is_none();
+            if idle {
+                return Ok(());
+            }
+            st = self.wait_done(st);
+        }
+    }
+
+    /// The flush thread: writes immutable memtables to L0, oldest first.
+    fn flush_loop(&self) {
+        let _guard = PanicGuard(self);
+        let mut st = self.lock_state();
+        loop {
+            while !self.shutting_down() && (st.imms.is_empty() || st.bg_error.is_some()) {
+                st = self.bg_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if self.shutting_down() {
+                // Unflushed memtables are in their WALs (or, if written
+                // without one, lost on close as documented).
+                return;
+            }
+            st = self.flush_oldest(st);
+        }
+    }
+
+    fn flush_oldest<'a>(&'a self, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let imm = st.imms.front().cloned().expect("an immutable memtable");
+        let number = st.versions.new_file_number();
+        st.pending_outputs.insert(number);
+        st.flushing = true;
+        drop(st);
+
+        // The table and its directory entry are durable before the MANIFEST
+        // names it.
+        let written = if imm.mem.is_empty() {
+            Ok(None)
         } else {
-            let versions = &mut w.versions;
-            let outputs = Outputs {
-                fs: self.fs.as_ref(),
-                dir: &self.dir,
-                opts: &self.opts,
-                new_file_number: &mut || versions.new_file_number(),
-            }
-            .merge(&c, &self.tables)?;
-            // The new names must be durable before the MANIFEST uses them.
-            self.fs.sync_dir(&self.dir)?;
-            for (level, files) in [(c.level, &c.inputs), (c.level + 1, &c.next_inputs)] {
-                let bytes = files.iter().map(|f| f.file_size).sum();
-                add(&self.counters.levels[level].bytes_compacted, bytes);
-            }
-            add(
-                &into.bytes_written,
-                outputs.iter().map(|f| f.file_size).sum(),
-            );
-            outputs
+            write_level0_table(self.fs.as_ref(), &self.dir, &self.opts, &imm.mem, number)
+                .and_then(|meta| self.fs.sync_dir(&self.dir).map(|()| Some(meta)))
         };
-        w.versions.log_and_apply(c.edit(outputs))?;
-        w.compact_pointers[c.level] = c.pointer();
-        self.install_super_version(&w.mem, Vec::new(), w.versions.current());
-        // Failure here only leaves garbage for later.
-        let _ = self.remove_obsolete(&w.versions);
-        Ok(())
+
+        let mut st = self.lock_state();
+        let result = written.and_then(|meta| {
+            let size = meta.as_ref().map_or(0, |m| m.file_size);
+            let edit = VersionEdit {
+                // WALs before the next memtable's hold nothing unflushed.
+                log_number: Some(imm.next_log),
+                // Every entry of `imm` is at or below the visible number.
+                last_sequence: SeqNo::new(self.read.visible_seq()),
+                new_files: meta.into_iter().map(|m| (0, m)).collect(),
+                ..VersionEdit::default()
+            };
+            st.versions.log_and_apply(edit)?;
+            add(&self.counters.levels[0].bytes_written, size);
+            Ok(())
+        });
+        st.pending_outputs.remove(&number);
+        match result {
+            Ok(()) => {
+                let flushed = st.imms.pop_front();
+                debug_assert_eq!(flushed.map(|i| i.id), Some(imm.id));
+                self.install_super_version(&st);
+                self.bg_cv.notify_all(); // the compaction thread
+                st = self.remove_obsolete(st);
+                st.flushed_id = imm.id;
+            }
+            Err(e) => self.set_bg_error(&mut st, e),
+        }
+        st.flushing = false;
+        self.done_cv.notify_all();
+        st
+    }
+
+    /// The compaction thread: compacts while any level is over its limit.
+    fn compact_loop(&self) {
+        let _guard = PanicGuard(self);
+        let mut st = self.lock_state();
+        loop {
+            let c = loop {
+                if self.shutting_down() {
+                    return;
+                }
+                if st.bg_error.is_none() {
+                    // A temporary: holding the version would keep the files
+                    // it lists from being deleted.
+                    let picked =
+                        compaction::pick(&st.versions.current(), &self.opts, &st.compact_pointers);
+                    if let Some(c) = picked {
+                        break c;
+                    }
+                }
+                st = self.bg_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            };
+            st.compacting = true;
+            st = self.compact(st, c);
+            st.compacting = false;
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn compact<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, State>,
+        c: Compaction,
+    ) -> MutexGuard<'a, State> {
+        let into = &self.counters.levels[c.level + 1];
+        let result = if c.is_trivial_move() {
+            add(&into.trivial_moves, 1);
+            st.versions
+                .log_and_apply(c.edit(vec![(*c.inputs[0]).clone()]))
+        } else {
+            drop(st);
+            let mut allocated = Vec::new();
+            let merged = {
+                // Briefly takes `state` per output file; the number is
+                // pending before the file exists.
+                let mut new_file_number = || {
+                    let mut st = self.lock_state();
+                    let n = st.versions.new_file_number();
+                    st.pending_outputs.insert(n);
+                    allocated.push(n);
+                    n
+                };
+                let stop = || self.shutting_down.load(Ordering::Relaxed);
+                Outputs {
+                    fs: self.fs.as_ref(),
+                    dir: &self.dir,
+                    opts: &self.opts,
+                    new_file_number: &mut new_file_number,
+                    stop: &stop,
+                }
+                .merge(&c, &self.tables)
+            };
+            // The new names must be durable before the MANIFEST uses them.
+            let merged = merged.and_then(|outputs| self.fs.sync_dir(&self.dir).map(|()| outputs));
+            st = self.lock_state();
+            let result = merged.and_then(|outputs| {
+                for (level, files) in [(c.level, &c.inputs), (c.level + 1, &c.next_inputs)] {
+                    let bytes = files.iter().map(|f| f.file_size).sum();
+                    add(&self.counters.levels[level].bytes_compacted, bytes);
+                }
+                add(
+                    &into.bytes_written,
+                    outputs.iter().map(|f| f.file_size).sum(),
+                );
+                st.versions.log_and_apply(c.edit(outputs))
+            });
+            for n in allocated {
+                st.pending_outputs.remove(&n);
+            }
+            result
+        };
+        match result {
+            Ok(()) => {
+                st.compact_pointers[c.level] = c.pointer();
+                self.install_super_version(&st);
+                st = self.remove_obsolete(st);
+            }
+            // Cancelled by shutdown: the partial outputs are already gone.
+            Err(_) if self.shutting_down() => {}
+            Err(e) => self.set_bg_error(&mut st, e),
+        }
+        st
     }
 
     fn wal_path(&self, number: u64) -> PathBuf {
         self.dir.join(FileKind::Wal(number).file_name())
     }
 
-    fn delete_obsolete_files(&self) -> Result<()> {
-        let w = self.lock_state();
-        self.remove_obsolete(&w.versions)
-    }
-
-    /// Deletes files FerriteDB created that the current state no longer needs.
+    /// Names of files FerriteDB created that nothing needs any more. Must be
+    /// called with `state` held: a file allocated later is not listed, and
+    /// one allocated earlier is live, pending or truly obsolete.
     /// Unrecognized files are never touched.
-    fn remove_obsolete(&self, versions: &VersionSet) -> Result<()> {
-        let live = versions.live_files();
-        for name in self.fs.list_dir(&self.dir)? {
-            let obsolete = match FileKind::parse(&name) {
-                Some(FileKind::Wal(n)) => n < versions.log_number(),
+    fn obsolete_files(&self, st: &State) -> Result<Vec<String>> {
+        let mut live = st.versions.live_files();
+        live.extend(&st.pending_outputs);
+        let log_number = st.versions.log_number();
+        Ok(self
+            .fs
+            .list_dir(&self.dir)?
+            .into_iter()
+            .filter(|name| match FileKind::parse(name) {
+                Some(FileKind::Wal(n)) => n < log_number,
                 Some(FileKind::Table(n)) | Some(FileKind::Manifest(n)) => !live.contains(&n),
                 Some(FileKind::Temp(_)) => true,
                 Some(FileKind::Current | FileKind::Lock) | None => false,
-            };
-            if obsolete {
-                if let Some(FileKind::Table(n)) = FileKind::parse(&name) {
-                    self.tables.evict(n);
-                }
-                self.fs.remove_file(&self.dir.join(&name))?;
+            })
+            .collect())
+    }
+
+    /// Deletes `names`; another cleanup may have deleted some already.
+    fn delete_files(&self, names: Vec<String>) -> Result<()> {
+        for name in names {
+            if let Some(FileKind::Table(n)) = FileKind::parse(&name) {
+                self.tables.evict(n);
+            }
+            match self.fs.remove_file(&self.dir.join(&name)) {
+                Err(e) if e.io_kind() != Some(std::io::ErrorKind::NotFound) => return Err(e),
+                _ => {}
             }
         }
         Ok(())
     }
 
+    /// Lists obsolete files under `state`, then deletes them without it.
+    /// Failure only leaves garbage for later, so errors are ignored.
+    fn remove_obsolete<'a>(&'a self, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let names = self.obsolete_files(&st);
+        drop(st);
+        if let Ok(names) = names {
+            let _ = self.delete_files(names);
+        }
+        self.lock_state()
+    }
+
+    fn delete_obsolete_files(&self) -> Result<()> {
+        let names = self.obsolete_files(&self.lock_state())?;
+        self.delete_files(names)
+    }
+
     /// Reads the newest value of `key`.
-    pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
-        let key = key.as_ref();
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         // A guard, not an `Arc` clone: see "Guards and file deletion" in
         // `super_version`.
         let (sv, seq) = self.super_version();
@@ -671,29 +1127,6 @@ impl Db {
             }
         }
         Ok(None)
-    }
-
-    /// Sizes and activity per level since the database was opened.
-    pub fn stats(&self) -> Stats {
-        self.counters.snapshot(&self.super_version().0.version)
-    }
-
-    /// Block cache lookups that hit and that missed (diagnostics and tests).
-    pub fn block_cache_hits_and_misses(&self) -> (u64, u64) {
-        self.tables
-            .block_cache()
-            .map_or((0, 0), |c| c.hits_and_misses())
-    }
-
-    /// Number of live table files at each level (diagnostics and tests).
-    pub fn level_file_counts(&self) -> [usize; crate::NUM_LEVELS] {
-        let sv = self.super_version().0;
-        std::array::from_fn(|level| sv.version.files[level].len())
-    }
-
-    /// Number of live table files (diagnostics and tests).
-    pub fn num_table_files(&self) -> usize {
-        self.super_version().0.version.num_files()
     }
 }
 
@@ -812,7 +1245,7 @@ impl Writer {
 /// group from the queue, gives every follower the result and makes the next
 /// writer the leader, so leadership is never lost.
 struct Group<'a> {
-    db: &'a Db,
+    db: &'a DbInner,
     members: Vec<Arc<Writer>>,
     /// Set once followers were handed inserts of their own.
     latch: Option<Arc<Latch>>,
@@ -831,10 +1264,12 @@ impl Drop for Group<'_> {
         let result = self.result.take().unwrap_or_else(|| {
             // The panic may have left part of the group in the WAL or the
             // memtable, so refuse further writes as after a WAL error. The
-            // state lock was released while unwinding out of the commit.
+            // `log` and `state` locks were released while unwinding out of
+            // the commit.
             let e = Error::from(std::io::Error::other("a write group leader panicked"));
-            let mut w = self.db.lock_state();
-            Err(w.bg_error.get_or_insert(e).clone())
+            let mut st = self.db.lock_state();
+            self.db.set_bg_error(&mut st, e);
+            Err(st.bg_error.clone().expect("just set"))
         });
         let next = {
             let mut q = self.db.lock_queue();

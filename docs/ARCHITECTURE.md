@@ -72,12 +72,25 @@ was written after the snapshot.
    result and wakes the writer now at the head. A WAL error fails the whole
    group and stops all later writes.
 
-When the memtable exceeds `write_buffer_size` it becomes immutable, a new
-memtable and WAL segment are started, and a background thread flushes it to
-an L0 SSTable. If flushes or compactions fall behind, writers are slowed and
-then stopped (**write stalls**) so memory and L0 file counts stay bounded.
-Phase 5 replaces abrupt stalls with smooth rate limiting to protect p99
-write latency.
+When the memtable exceeds `write_buffer_size`, the next leader **switches**
+it before writing its group: the memtable becomes immutable and a new
+memtable and WAL segment are started. The switch (between groups, under the
+WAL lock) first syncs the old WAL if it holds unsynced `Buffered` records,
+then creates the new WAL and syncs the directory, so a new WAL's name is
+durable before any write in it is acknowledged and a later WAL can never
+survive a crash that loses an earlier one's acknowledged records. A
+background thread then flushes the immutable memtable to an L0 SSTable. At
+most `max_write_buffer_number` memtables (default 2: the active one and one
+being flushed) exist; a leader that needs another waits for a flush, which
+bounds memory. Slowing and stopping writers when L0 grows (**write stalls**)
+comes next; Phase 5 replaces abrupt stalls with smooth rate limiting to
+protect p99 write latency.
+
+`Db::flush` switches a non-empty memtable through the write queue and waits
+until it and every older immutable memtable are in L0 and the MANIFEST. It
+does **not** wait for the compactions that may follow (until Phase 3 it did,
+because compaction ran inline); `Db::wait_for_compactions` waits until no
+flush or compaction is pending or running.
 
 ### WAL format
 
@@ -167,11 +180,12 @@ loss under exactly those rules, which is how recovery is tested.
 | Component | Readers | Writers |
 |---|---|---|
 | memtable skiplist | lock-free (`Acquire` loads) | CAS-linked inserts |
-| SuperVersion | atomic load (`arc-swap`), no lock | swapped by flush/compaction |
+| SuperVersion | atomic load (`arc-swap`), no lock | installed under the state lock |
 | write queue | n/a | short leaf mutex, never held during I/O |
-| WAL | n/a | one leader per write group |
+| WAL (`log` lock) | n/a | one leader per write group |
+| memtables, versions, pending outputs (`state` lock) | n/a | leader at a switch; background threads, released during I/O |
 | block cache | sharded locks | sharded locks |
-| flush / compaction | n/a | background threads |
+| flush / compaction | n/a | one `ferrite-flush` and one `ferrite-compact` thread |
 
 A **SuperVersion** is what a read needs: the active memtable, the immutable
 memtables and the current version (table files). It lives in an `ArcSwap`,
@@ -189,9 +203,10 @@ order reversed), are in `ferrite-lsm/src/super_version.rs`.
 
 Writers meet in the **write queue** (a `Mutex<VecDeque>` of waiters, each
 with its own condition variable). Only the leader, the writer at the head,
-takes the WAL/state lock, and it never holds the queue lock at the same
-time: it gathers its group under the queue lock, commits under the state
-lock, then pops the group under the queue lock again. Only a leader pops,
+takes the WAL (`log`) lock, and it never holds the queue lock at the same
+time: it gathers its group under the queue lock, commits under the `log`
+lock (taking `state` only briefly, to check the background error and the
+memtable), then pops the group under the queue lock again. Only a leader pops,
 and it marks the new head as leader in the same step, so there is always
 exactly one. A drop guard performs the pop-and-hand-off on every exit,
 including a panic (which also sets the background error, since part of the
@@ -204,8 +219,8 @@ WAL write the leader hands each follower an `Arc` to the memtable and the
 sequence number of its first entry (contiguous, in queue order, matching the
 merged WAL record), inserts its own batch, and waits on a count-down latch.
 Only when every follower has counted down does it store the group's last
-sequence number (`Release`) and, if the memtable is full, flush; so the
-memtable is never switched while a follower is still inserting, and a reader
+sequence number (`Release`); memtables are switched only between groups, so
+the memtable is never switched while a follower is still inserting, and a reader
 never sees the visible number cover an entry that is not yet in the
 memtable. The latch's `Release` decrement and the leader's `Acquire` wait
 carry the followers' inserts to the publish; `ferrite-lsm/src/latch.rs` has
@@ -218,8 +233,46 @@ leadership while its followers are still inserting. Followers return only
 after the publish, so every writer reads its own write. With the option off,
 or in a group of one, the leader inserts the whole group itself.
 
-Until background threads arrive, flush and compaction run inline in the
-leader that filled the memtable.
+### Background flush and compaction
+
+Two threads, `ferrite-flush` and `ferrite-compact`, do the background work.
+They take only the `state` lock and release it for all table I/O.
+
+* **Flush** takes the oldest immutable memtable, reserves a table number,
+  writes the table and syncs the directory without the lock, then under it
+  appends a `VersionEdit` whose log number is the WAL started when *that*
+  memtable was frozen (with several immutable memtables, older WALs are
+  obsolete but the next memtable's WAL is not) and whose last sequence is
+  the visible one. Flushes are FIFO on one thread, so L0 order is file
+  number order.
+* **Compaction** picks under the lock, merges without it and applies under
+  it again. Only this thread removes files from a version and a flush only
+  adds L0 files, so a picked compaction's inputs stay valid while it runs.
+  Output numbers come from a closure that briefly takes the lock.
+* **Pending outputs.** A table number goes into `pending_outputs` (under
+  `state`) before its file is created and leaves when the edit naming it is
+  applied. Obsolete-file cleanup lists the directory under `state`, treats
+  as live every file of every version a reader can still reach, the pending
+  outputs, the current MANIFEST and the WALs at or after the log number, and
+  deletes the rest outside the lock (a file already gone is fine).
+* **Errors.** A failed WAL, table or MANIFEST write, or a panic on a
+  background thread (caught by a drop guard), sets the background error. It
+  wakes every waiter (stalled leaders, `flush`, `wait_for_compactions`),
+  stops background work and fails every later write; reads keep working.
+* **Shutdown.** Dropping `Db` sets `shutting_down`, wakes both condition
+  variables and joins both threads before the `LOCK` file is released. A
+  flush in progress finishes; a compaction stops at its next output file or
+  within 4096 entries and deletes its partial outputs. The threads hold the
+  shared `DbInner`, not the `Db` that owns the lock, and an iterator holds
+  only its SuperVersion and the table cache, so an iterator that outlives
+  its `Db` does not keep the database locked (but a database reopened
+  meanwhile may delete files it still reads).
+
+Lock order: the write queue is a leaf; otherwise `log`, then `state`, then
+leaf locks (table cache, block cache shards, the file system's own). Nothing
+takes `log` while holding `state`; a leader waiting for room holds `log` and
+waits on `state`'s condition variable, which is safe because the background
+threads never take `log`.
 
 ## Extensibility toward SQL
 

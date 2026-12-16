@@ -27,7 +27,7 @@ fn open(fs: &Arc<MemFs>, opts: Options) -> Db {
 }
 
 fn check_grouping(db: &Db, concurrent: bool) {
-    let groups = db.concurrent_groups.load(Ordering::SeqCst);
+    let groups = db.inner.concurrent_groups.load(Ordering::SeqCst);
     if concurrent {
         assert!(groups > 0, "no group inserted concurrently");
     } else {

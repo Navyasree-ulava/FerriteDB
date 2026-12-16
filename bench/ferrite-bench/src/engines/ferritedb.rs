@@ -6,6 +6,8 @@
 //! `flush` writes the memtable to a table, because FerriteDB has no public
 //! call that only syncs the WAL. This is more work than a log sync, and it is
 //! included in the final-flush time, disk usage and write amplification.
+//! Since flush and compaction moved to background threads, `Db::flush` waits
+//! for the memtable flush only, not for compactions it triggers.
 
 use std::path::Path;
 

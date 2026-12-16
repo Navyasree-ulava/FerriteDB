@@ -335,6 +335,8 @@ fn compaction_moves_data_down_and_keeps_it_readable() {
             model.insert(key, i.to_le_bytes().to_vec());
         }
     }
+    // Flush and compaction run in the background; let them catch up.
+    db.wait_for_compactions().unwrap();
     let levels = db.level_file_counts();
     assert!(levels[0] < 2, "L0 within its trigger: {levels:?}");
     assert!(
@@ -369,6 +371,7 @@ fn compaction_keeps_files_that_an_open_scan_reads() {
         }
     }
     db.flush().unwrap();
+    db.wait_for_compactions().unwrap();
     assert!(
         table_files(&fs) > db.num_table_files(),
         "the scan pins files"
@@ -379,6 +382,7 @@ fn compaction_keeps_files_that_an_open_scan_reads() {
     // The scan is gone, so the next cleanup removes what it pinned.
     db.put("x", "y").unwrap();
     db.flush().unwrap();
+    db.wait_for_compactions().unwrap();
     assert_eq!(table_files(&fs), db.num_table_files());
 }
 
@@ -395,6 +399,8 @@ fn compaction_works_on_the_real_file_system() {
             )
             .unwrap();
         }
+        db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
         assert_eq!(scan_all(&db).len(), 500);
         assert!(db.level_file_counts()[1..].iter().sum::<usize>() > 0);
     }
@@ -421,6 +427,7 @@ fn overwrites_and_deletes_are_reclaimed() {
         }
     }
     db.flush().unwrap();
+    db.wait_for_compactions().unwrap();
     // 20 rounds wrote about 360 KiB; the live data is about 18 KiB.
     assert!(table_bytes(&fs) < 100 * 1024, "{}", table_bytes(&fs));
 }
@@ -446,6 +453,7 @@ fn merging_a_tombstone_with_its_data_removes_both() {
         db.delete(format!("k{i:04}")).unwrap();
     }
     db.flush().unwrap();
+    db.wait_for_compactions().unwrap();
     assert_eq!(db.num_table_files(), 0);
     assert_eq!(table_bytes(&fs), 0);
     assert_eq!(db.get("k0000").unwrap(), None);
@@ -511,10 +519,11 @@ fn a_guarded_read_keeps_its_files_through_compaction() {
             db.put(format!("k{i:04}"), [round as u8; 20]).unwrap();
         }
         db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
     };
     write_round(0);
 
-    let (guard, _) = db.super_version();
+    let (guard, _) = db.inner.super_version();
     let held: Vec<u64> = guard
         .version
         .files
@@ -527,6 +536,7 @@ fn a_guarded_read_keeps_its_files_through_compaction() {
         write_round(round);
     }
     let current: std::collections::HashSet<u64> = db
+        .inner
         .super_version()
         .0
         .version
@@ -562,12 +572,15 @@ fn scans_open_files_as_they_reach_them_and_the_cache_is_bounded() {
             db.put(format!("k{i:05}"), [1u8; 20]).unwrap();
         }
         db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
     }
     let opts = Options {
         max_open_tables: 3,
         ..tiny_levels()
     };
     let db = open(&fs, opts);
+    // Nothing left to compact, so the cache holds only what reads opened.
+    db.wait_for_compactions().unwrap();
     let files = db.num_table_files();
     let levels = db.level_file_counts();
     assert!(files > 10, "{levels:?}");
@@ -576,7 +589,7 @@ fn scans_open_files_as_they_reach_them_and_the_cache_is_bounded() {
     assert_eq!(first.0, b"k01500");
     let used_levels = levels[1..].iter().filter(|&&n| n > 0).count();
     assert!(
-        db.tables.cached().len() <= levels[0] + used_levels,
+        db.inner.tables.cached().len() <= levels[0] + used_levels,
         "a short scan opens one file per level, not all {files}"
     );
 
@@ -584,7 +597,7 @@ fn scans_open_files_as_they_reach_them_and_the_cache_is_bounded() {
     for i in (0..3000u32).step_by(101) {
         assert!(db.get(format!("k{i:05}")).unwrap().is_some(), "k{i:05}");
     }
-    assert!(db.tables.cached().len() <= 3);
+    assert!(db.inner.tables.cached().len() <= 3);
 }
 
 #[test]
@@ -598,7 +611,9 @@ fn deleted_tables_leave_the_table_cache() {
         assert_eq!(scan_all(&db).len(), 300);
     }
     db.flush().unwrap();
+    db.wait_for_compactions().unwrap();
     let live: std::collections::HashSet<u64> = db
+        .inner
         .super_version()
         .0
         .version
@@ -607,7 +622,7 @@ fn deleted_tables_leave_the_table_cache() {
         .flatten()
         .map(|f| f.number)
         .collect();
-    assert!(db.tables.cached().iter().all(|n| live.contains(n)));
+    assert!(db.inner.tables.cached().iter().all(|n| live.contains(n)));
 }
 
 #[test]
@@ -626,6 +641,7 @@ fn repeated_reads_hit_the_block_cache_and_compaction_stays_out_of_it() {
                 .unwrap();
         }
         db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
         assert!(db.level_file_counts()[1..].iter().sum::<usize>() > 0);
         assert_eq!(
             db.block_cache_hits_and_misses().0,
@@ -684,9 +700,11 @@ fn stats_match_the_bytes_on_disk() {
     assert_eq!(before.levels[0].bytes, file_bytes(&fs, ".sst"));
     assert_eq!(before.levels[0].bytes_written, file_bytes(&fs, ".sst"));
 
-    // The third flush reaches the trigger and merges all of L0 into L1.
+    // The third flush reaches the trigger and merges all of L0 into L1, in
+    // the background.
     write_round(2);
     db.flush().unwrap();
+    db.wait_for_compactions().unwrap();
     let s = db.stats();
     assert_eq!(s.levels[0].files, 0);
     assert_eq!(s.levels[0].bytes_compacted, s.levels[0].bytes_written);
