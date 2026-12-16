@@ -46,7 +46,8 @@ re-derive what those files already say.
 - Benchmarks are timing-sensitive: do not build or run anything heavy while
   one is running. Speed on this laptop drifts, so compare builds by running
   them alternately and look at paired ratios.
-- Unsafe code is confined to `ferrite-memtable` (`arena.rs`, `skiplist.rs`);
-  every unsafe block needs a `// SAFETY:` comment. MSRV is 1.89.
+- Unsafe code is confined to `ferrite-memtable` (`arena.rs`, `skiplist.rs`) plus
+  hardware CRC32C in `ferrite-core/src/checksum.rs`; every unsafe block needs a
+  `// SAFETY:` comment. MSRV is 1.89.
 - `bench-data/` is ignored scratch space. Published results go in
   `bench-results/` with a short `.md` describing the machine.

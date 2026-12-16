@@ -1,9 +1,12 @@
 //! CRC32C (Castagnoli) checksums.
 //!
-//! Every persisted record and block carries a CRC32C. This is a portable
-//! slicing-by-8 software implementation so `ferrite-core` stays
-//! dependency-free. Switching to SSE4.2 / ARMv8 CRC instructions is a planned
-//! Phase 5 optimization and must be benchmarked against this baseline.
+//! Every persisted record and block carries a CRC32C. It is computed with the
+//! SSE4.2 (x86_64) or ARMv8 CRC (aarch64) instructions when the CPU has them,
+//! detected at run time, and otherwise (and always under Miri) with a portable
+//! slicing-by-8 software implementation. All paths return identical values.
+//!
+//! This is the only module outside `ferrite-memtable` that may use `unsafe`,
+//! and only to call the hardware implementations after feature detection.
 
 const POLY: u32 = 0x82f6_3b78; // reflected Castagnoli polynomial
 
@@ -41,6 +44,78 @@ const fn build_tables() -> [[u32; 256]; 8] {
 
 /// Extends a running CRC32C with `data`. Start with `crc = 0`.
 pub fn extend(crc: u32, data: &[u8]) -> u32 {
+    match extend_hardware(crc, data) {
+        Some(crc) => crc,
+        None => extend_software(crc, data),
+    }
+}
+
+/// [`extend`] using CRC instructions, or `None` if this CPU has none.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn extend_hardware(crc: u32, data: &[u8]) -> Option<u32> {
+    if !std::arch::is_x86_feature_detected!("sse4.2") {
+        return None;
+    }
+    // SAFETY: `extend_sse42` requires only the SSE4.2 target feature, and the
+    // check above established that the running CPU supports it.
+    Some(unsafe { extend_sse42(crc, data) })
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "sse4.2")]
+fn extend_sse42(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+
+    let (chunks, rest) = data.as_chunks::<8>();
+    let mut wide = u64::from(!crc);
+    for c in chunks {
+        wide = _mm_crc32_u64(wide, u64::from_le_bytes(*c));
+    }
+    // The instruction zero-extends its 32-bit result, so this is lossless.
+    let mut crc = wide as u32;
+    for &b in rest {
+        crc = _mm_crc32_u8(crc, b);
+    }
+    !crc
+}
+
+/// [`extend`] using CRC instructions, or `None` if this CPU has none.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[inline]
+fn extend_hardware(crc: u32, data: &[u8]) -> Option<u32> {
+    if !std::arch::is_aarch64_feature_detected!("crc") {
+        return None;
+    }
+    // SAFETY: `extend_armv8` requires only the `crc` target feature, and the
+    // check above established that the running CPU supports it.
+    Some(unsafe { extend_armv8(crc, data) })
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "crc")]
+fn extend_armv8(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+
+    let (chunks, rest) = data.as_chunks::<8>();
+    let mut crc = !crc;
+    for c in chunks {
+        crc = __crc32cd(crc, u64::from_le_bytes(*c));
+    }
+    for &b in rest {
+        crc = __crc32cb(crc, b);
+    }
+    !crc
+}
+
+#[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[inline]
+fn extend_hardware(_crc: u32, _data: &[u8]) -> Option<u32> {
+    None
+}
+
+/// Portable slicing-by-8 implementation of [`extend`].
+fn extend_software(crc: u32, data: &[u8]) -> u32 {
     let mut crc = !crc;
     let (chunks, rest) = data.as_chunks::<8>();
     for c in chunks {
@@ -105,14 +180,54 @@ mod tests {
 
     #[test]
     fn known_vectors() {
-        // Standard check value for CRC-32C.
-        assert_eq!(crc32c(b"123456789"), 0xe306_9283);
-        assert_eq!(crc32c(b""), 0);
-        // RFC 3720 (iSCSI) B.4 test vectors.
-        assert_eq!(crc32c(&[0u8; 32]), 0x8a91_36aa);
-        assert_eq!(crc32c(&[0xffu8; 32]), 0x62a8_ab43);
         let ascending: Vec<u8> = (0u8..32).collect();
-        assert_eq!(crc32c(&ascending), 0x46dd_794e);
+        let vectors: [(&[u8], u32); 5] = [
+            // Standard check value for CRC-32C.
+            (b"123456789", 0xe306_9283),
+            (b"", 0),
+            // RFC 3720 (iSCSI) B.4 test vectors.
+            (&[0u8; 32], 0x8a91_36aa),
+            (&[0xffu8; 32], 0x62a8_ab43),
+            (&ascending, 0x46dd_794e),
+        ];
+        for (data, expected) in vectors {
+            assert_eq!(crc32c(data), expected);
+            assert_eq!(extend_software(0, data), expected);
+            if let Some(actual) = extend_hardware(0, data) {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_matches_software() {
+        if extend_hardware(0, &[]).is_none() {
+            return; // no CRC instructions here, or running under Miri
+        }
+        let hardware = |crc, data: &[u8]| extend_hardware(crc, data).unwrap();
+        let buf: Vec<u8> = (0..316u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for offset in 0..8 {
+            for len in 0..=300 {
+                let data = &buf[offset..offset + len];
+                let expected = extend_software(0, data);
+                assert_eq!(hardware(0, data), expected, "offset {offset} len {len}");
+                for seed in [1, 0xe306_9283, u32::MAX] {
+                    assert_eq!(hardware(seed, data), extend_software(seed, data));
+                }
+                // Every split point, at one unaligned offset (all would be slow).
+                let splits = if offset == 3 { 0..len + 1 } else { 0..0 };
+                for split in splits {
+                    let (a, b) = data.split_at(split);
+                    let (hw_a, sw_a) = (hardware(0, a), extend_software(0, a));
+                    assert_eq!(hardware(hw_a, b), expected);
+                    // A running CRC can move between the two implementations.
+                    assert_eq!(hardware(sw_a, b), expected);
+                    assert_eq!(extend_software(hw_a, b), expected);
+                }
+            }
+        }
     }
 
     #[test]

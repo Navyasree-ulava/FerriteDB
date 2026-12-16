@@ -20,9 +20,10 @@
 //! * **Size accounting.** The arena reports bytes used; the engine freezes
 //!   the memtable and schedules a flush when it crosses `write_buffer_size`.
 //!
-//! This crate contains the only non-trivial `unsafe` in the engine, confined
-//! to `arena.rs` and `skiplist.rs`. It is tested under Miri in CI and model
-//! checked with `loom` (`RUSTFLAGS="--cfg loom"`, see `docs/TESTING.md`).
+//! Apart from the calls to hardware CRC32C in `ferrite-core`'s `checksum.rs`,
+//! this crate contains the only `unsafe` in the engine, confined to `arena.rs`
+//! and `skiplist.rs`. It is tested under Miri in CI and model checked with
+//! `loom` (`RUSTFLAGS="--cfg loom"`, see `docs/TESTING.md`).
 
 mod arena;
 mod memtable;
