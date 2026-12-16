@@ -60,6 +60,53 @@ Long-running randomized tests (crash loops, big proptest case counts) run
 behind `--ignored` or an environment variable so `cargo test` stays fast;
 CI runs them on a schedule.
 
+## Concurrency stress tests
+
+`crates/ferritedb/tests/concurrency.rs` runs several threads against one
+database (on `MemFs` and on a temporary directory with `StdFs`), with a tiny
+write buffer so flushes and compactions run constantly, and a mix of `Sync`,
+`Buffered` and `None` durability. A global logical clock (an `AtomicU64`,
+`SeqCst`) stamps every operation when it is invoked and when it responds. The
+checker then rejects any history that real-time order alone proves illegal:
+
+* reads from the future, and stale reads (the returned write had already been
+  overwritten by a write that completed before the read began);
+* non-monotonic reads (a read that began after another finished returns an
+  older write);
+* scans that are unsorted, have duplicate keys, or miss or invent a key (each
+  key of a scan is judged like a read over the scan's interval);
+* torn batches (the two keys of a batch pair seen with different values).
+
+The workloads are single-writer registers, batch pairs, multi-writer unique
+values, and multi-writer values with deletes. A final scan after all threads
+finish is checked too. Negative controls feed the checker hand-made histories
+(stale read, torn pair, future read, non-monotonic reads, missing key,
+unsorted scan) and assert that each is reported.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FERRITE_STRESS_SEED` | current time | base seed (decimal or `0x` hex); printed when a test fails |
+| `FERRITE_STRESS_OPS` | 600 | operations per thread |
+| `FERRITE_STRESS_THREADS` | 4 | worker threads |
+
+Long-run recipe:
+
+```sh
+FERRITE_STRESS_OPS=20000 FERRITE_STRESS_THREADS=8 \
+  cargo test --release -p ferritedb --test concurrency
+# loop with fresh seeds until one fails
+for i in $(seq 1 50); do
+  cargo test --release -p ferritedb --test concurrency -q || break
+done
+# reproduce a failure
+FERRITE_STRESS_SEED=<seed> FERRITE_STRESS_OPS=<ops> FERRITE_STRESS_THREADS=<n> \
+  cargo test -p ferritedb --test concurrency <test name>
+```
+
+Thread interleavings are not reproducible from the seed alone (the seed fixes
+each thread's operations, not the scheduler), so a failure may need several
+runs with the same seed to reappear.
+
 ## Reproducing failures
 
 Every randomized test prints its seed on failure. Re-run with that seed
