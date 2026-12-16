@@ -7,11 +7,25 @@
 //!   writers queued behind it (up to 1 MiB, less for a small leader batch;
 //!   a writer asking for stronger durability than the leader, or a flush,
 //!   ends the group), and under the `state` lock writes them as one merged
-//!   batch: one WAL record, one sync or flush, one memtable insert. It then
-//!   pops the group, hands every member the result and wakes the next
-//!   leader. A drop guard does that last step on every path, including a
-//!   panic, so leadership is never lost. A WAL error fails the whole group
-//!   and sets `bg_error`, after which every write fails.
+//!   batch: one WAL record, one sync or flush. It then pops the group, hands
+//!   every member the result and wakes the next leader. A drop guard does
+//!   that last step on every path, including a panic, so leadership is never
+//!   lost. A WAL error fails the whole group and sets `bg_error`, after which
+//!   every write fails.
+//! * Memtable inserts within a group run in parallel when
+//!   `Options::concurrent_memtable_writes` is on (the default) and the group
+//!   has more than one member. After the WAL write the leader gives each
+//!   follower an `Arc` to the memtable and the sequence number of its first
+//!   entry (numbered as in the merged record), inserts its own batch, and
+//!   waits on a [`Latch`] until every follower has inserted and counted it
+//!   down. Only then does it publish the group's last sequence number and,
+//!   if the memtable is full, flush. A follower that panics counts down
+//!   through a drop guard and marks the latch failed; the leader then sets
+//!   `bg_error` and publishes nothing, so no reader sees part of a group.
+//!   The `Group` guard also waits on the latch, so a panicking leader cannot
+//!   hand on leadership while followers are still inserting. Followers get
+//!   `Done` only after the publish, so a writer reads its own write.
+//!   Otherwise the leader inserts the merged batch itself.
 //! * Flushes and compactions run inline in the leader when the memtable
 //!   fills, under the `state` lock.
 //! * Lock order: `queue` is a leaf, never held while taking another lock
@@ -21,9 +35,10 @@
 //!   (memtable, immutable memtables, version) from an atomically swapped
 //!   pointer, then the visible sequence number. The order, and the invariant writers keep
 //!   so that it is enough, are explained in [`crate::super_version`].
-//! * A writer inserts into the memtable, then stores the visible sequence
-//!   number with `Release`; flush and compaction install a new SuperVersion
-//!   only after the data in it is visible.
+//! * A group's inserts all happen before the leader stores the visible
+//!   sequence number with `Release` (the latch's `Release` decrement and
+//!   `Acquire` wait order followers' inserts); flush and compaction install a
+//!   new SuperVersion only after the data in it is visible.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -40,6 +55,7 @@ use ferrite_wal::{LogReader, LogWriter};
 use crate::batch::{BatchEntry, WriteBatch};
 use crate::compaction::{self, CompactPointers, Compaction, Outputs};
 use crate::filename::{FileKind, LOCK};
+use crate::latch::Latch;
 use crate::options::{Durability, Options};
 use crate::stats::{Counters, Stats, add};
 use crate::super_version::{Guard, Published, SuperVersion};
@@ -73,6 +89,12 @@ pub struct Db {
     read: Published<SuperVersion>,
     pub(crate) tables: Arc<TableCache>,
     counters: Counters,
+    /// Test hook: followers panic half-way through a concurrent insert.
+    #[cfg(test)]
+    pub(crate) panic_in_follower_insert: std::sync::atomic::AtomicBool,
+    /// Test counter: groups whose members inserted concurrently.
+    #[cfg(test)]
+    pub(crate) concurrent_groups: std::sync::atomic::AtomicUsize,
     _lock: FileLock,
 }
 
@@ -203,6 +225,10 @@ impl Db {
             opts,
             tables,
             counters,
+            #[cfg(test)]
+            panic_in_follower_insert: Default::default(),
+            #[cfg(test)]
+            concurrent_groups: Default::default(),
             _lock: lock,
         };
         db.delete_obsolete_files()?;
@@ -294,20 +320,50 @@ impl Db {
             q.push_back(Arc::clone(&writer));
             q.len() == 1
         };
-        if !is_leader && let Some(result) = writer.wait() {
-            return result; // a leader committed our batch
+        if !is_leader {
+            loop {
+                match writer.wait() {
+                    Wakeup::Done(result) => return result, // a leader committed our batch
+                    Wakeup::Insert(task) => self.insert_as_follower(&writer, task),
+                    Wakeup::Leader => break,
+                }
+            }
         }
         // From here on, `group` hands leadership on however we leave,
         // including by panic.
         let mut group = Group {
             db: self,
             members: vec![writer],
+            latch: None,
             result: None,
         };
         self.gather(&mut group.members);
-        let result = self.commit_group(&group.members);
+        let result = self.commit_group(&group.members, &mut group.latch);
         group.result = Some(result.clone());
         result
+    }
+
+    /// A follower inserts its own batch for its leader, then counts down the
+    /// group's latch. It then still waits for the leader's `Done`, which
+    /// comes only after the group is visible.
+    fn insert_as_follower(&self, writer: &Writer, task: InsertTask) {
+        // Counts down on every exit, a panic included, so the leader never
+        // waits forever; `ok` stays false unless the insert finished.
+        let mut done = CountDown {
+            latch: &task.latch,
+            ok: false,
+        };
+        let batch = writer.batch_lock().take().expect("followers are writes");
+        #[cfg(test)]
+        if self
+            .panic_in_follower_insert
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // Half-way: one entry in, the rest not.
+            let _ = apply_entries(&task.mem, task.first, batch.iter().take(1));
+            panic!("injected follower insert panic");
+        }
+        done.ok = apply_entries(&task.mem, task.first, batch.iter()).is_ok();
     }
 
     /// Adds the writers queued behind the leader that may share its commit.
@@ -340,8 +396,10 @@ impl Db {
     }
 
     /// Commits a group: one WAL record and at most one sync for all of it,
-    /// then the memtable. The result applies to every member.
-    fn commit_group(&self, members: &[Arc<Writer>]) -> Result<()> {
+    /// then the memtable. The result applies to every member. If followers
+    /// insert their own batches, `latch` is set to the latch they count down,
+    /// so that the [`Group`] guard can wait for them even after a panic.
+    fn commit_group(&self, members: &[Arc<Writer>], latch: &mut Option<Arc<Latch>>) -> Result<()> {
         let mut w = self.lock_state();
         if let Some(e) = &w.bg_error {
             return Err(e.clone());
@@ -349,8 +407,11 @@ impl Db {
         let Some(mut batch) = members[0].batch_lock().take() else {
             return self.flush_locked(&mut w);
         };
+        let leader_len = batch.len();
+        // Followers keep their own batches: with concurrent inserts each
+        // inserts its own. The merged batch, in queue order, is the WAL record.
         for m in &members[1..] {
-            batch.append(&m.batch_lock().take().expect("followers are writes"));
+            batch.append(m.batch_lock().as_ref().expect("followers are writes"));
         }
         // The join rule keeps followers no stronger than the leader, but be
         // explicit: the group gets the strongest durability any member asked for.
@@ -387,7 +448,43 @@ impl Db {
             let appended = w.wal.bytes_written() - before;
             add(&self.counters.wal_bytes_written, appended);
         }
-        apply_to_memtable(&w.mem, &batch)?;
+        if self.opts.concurrent_memtable_writes && members.len() > 1 {
+            // Each member inserts its own batch on its own thread, numbered
+            // as in the merged record. Followers get their own `Arc` to the
+            // memtable; it cannot be switched anyway while we hold `state`.
+            #[cfg(test)]
+            self.concurrent_groups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let group_latch = Arc::new(Latch::new());
+            *latch = Some(Arc::clone(&group_latch));
+            let mut next = first.get() + leader_len as u64;
+            for m in &members[1..] {
+                let len = m.batch_lock().as_ref().map_or(0, WriteBatch::len);
+                let task = InsertTask {
+                    mem: Arc::clone(&w.mem),
+                    first: SeqNo::new(next).expect("within the checked group range"),
+                    latch: Arc::clone(&group_latch),
+                };
+                next += len as u64;
+                // Count before handing out, so the count never drops below
+                // the number of inserts still running.
+                group_latch.add();
+                m.set(Slot::Insert(task));
+            }
+            let leader_ok = apply_entries(&w.mem, first, batch.iter().take(leader_len)).is_ok();
+            let followers_ok = group_latch.wait();
+            if !(leader_ok && followers_ok) {
+                let e = Error::from(std::io::Error::other(
+                    "a write group member failed while inserting into the memtable",
+                ));
+                // Part of the group is in the memtable, unpublished; refuse
+                // writes as after a WAL error. Nothing is made visible.
+                w.bg_error = Some(e.clone());
+                return Err(e);
+            }
+        } else {
+            apply_to_memtable(&w.mem, &batch)?;
+        }
         let user_bytes: usize = batch
             .iter()
             .map(|entry| match entry {
@@ -397,7 +494,8 @@ impl Db {
             .sum();
         add(&self.counters.user_bytes_written, user_bytes as u64);
         w.last_seq = last;
-        // After the memtable insert, so a reader that sees `last` sees the data.
+        // After every member's memtable insert (the latch is at zero), so a
+        // reader that sees `last` sees the whole group.
         self.read.publish_seq(last.get());
 
         if w.mem.approximate_memory_usage() >= self.opts.write_buffer_size {
@@ -619,8 +717,41 @@ enum Slot {
     Waiting,
     /// At the front of the queue: commit a group.
     Leader,
+    /// The group's WAL write succeeded: insert this writer's batch, then
+    /// keep waiting for `Done`.
+    Insert(InsertTask),
     /// Committed (or failed) by a leader as part of its group.
     Done(Result<()>),
+}
+
+/// What [`Writer::wait`] woke up for.
+enum Wakeup {
+    Leader,
+    Insert(InsertTask),
+    Done(Result<()>),
+}
+
+/// A follower's share of a concurrent group insert.
+#[derive(Debug)]
+struct InsertTask {
+    /// The memtable to insert into; kept alive by this `Arc` whatever the
+    /// leader does next.
+    mem: Arc<MemTable>,
+    /// Sequence number of the follower's first entry.
+    first: SeqNo,
+    latch: Arc<Latch>,
+}
+
+/// Counts the latch down when dropped, so a panicking insert still does.
+struct CountDown<'a> {
+    latch: &'a Latch,
+    ok: bool,
+}
+
+impl Drop for CountDown<'_> {
+    fn drop(&mut self) {
+        self.latch.count_down(self.ok);
+    }
 }
 
 /// A request in the write queue: a batch, or a flush.
@@ -656,15 +787,16 @@ impl Writer {
         self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Blocks until a leader has committed this writer (`Some(result)`) or
-    /// it has become the leader (`None`).
-    fn wait(&self) -> Option<Result<()>> {
+    /// Blocks until this writer has become the leader, has an insert to do
+    /// for its leader, or has been committed by its leader.
+    fn wait(&self) -> Wakeup {
         let mut slot = self.slot_lock();
         loop {
             match std::mem::replace(&mut *slot, Slot::Waiting) {
                 Slot::Waiting => slot = self.wake.wait(slot).unwrap_or_else(|e| e.into_inner()),
-                Slot::Leader => return None,
-                Slot::Done(result) => return Some(result),
+                Slot::Leader => return Wakeup::Leader,
+                Slot::Insert(task) => return Wakeup::Insert(task),
+                Slot::Done(result) => return Wakeup::Done(result),
             }
         }
     }
@@ -682,12 +814,20 @@ impl Writer {
 struct Group<'a> {
     db: &'a Db,
     members: Vec<Arc<Writer>>,
+    /// Set once followers were handed inserts of their own.
+    latch: Option<Arc<Latch>>,
     /// `None` until the commit returns; still `None` here means it panicked.
     result: Option<Result<()>>,
 }
 
 impl Drop for Group<'_> {
     fn drop(&mut self) {
+        // If the leader panicked while followers were inserting, let them
+        // finish before anyone else can lead (and switch the memtable). On
+        // the normal path the latch is already at zero.
+        if let Some(latch) = &self.latch {
+            latch.wait();
+        }
         let result = self.result.take().unwrap_or_else(|| {
             // The panic may have left part of the group in the WAL or the
             // memtable, so refuse further writes as after a WAL error. The
@@ -732,9 +872,18 @@ fn create_dir_durably(fs: &dyn FileSystem, dir: &Path) -> Result<()> {
 
 /// Inserts a batch's entries; returns the last sequence number used.
 fn apply_to_memtable(mem: &MemTable, batch: &WriteBatch) -> Result<SeqNo> {
-    let first = batch.sequence().get();
+    apply_entries(mem, batch.sequence(), batch.iter())
+}
+
+/// Inserts `entries`, numbered from `first`; returns the last number used.
+fn apply_entries<'a>(
+    mem: &MemTable,
+    first: SeqNo,
+    entries: impl Iterator<Item = BatchEntry<'a>>,
+) -> Result<SeqNo> {
+    let first = first.get();
     let mut last = SeqNo::ZERO;
-    for (i, entry) in batch.iter().enumerate() {
+    for (i, entry) in entries.enumerate() {
         let seq = SeqNo::new(first + i as u64)
             .ok_or_else(|| Error::corruption("batch sequence numbers overflow"))?;
         match entry {

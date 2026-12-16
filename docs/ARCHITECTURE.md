@@ -196,8 +196,30 @@ and it marks the new head as leader in the same step, so there is always
 exactly one. A drop guard performs the pop-and-hand-off on every exit,
 including a panic (which also sets the background error, since part of the
 group may be in the WAL). `Db::flush` is a queue entry too, so it runs
-between groups. Until background threads arrive, flush and compaction run
-inline in the leader that filled the memtable.
+between groups.
+
+With `Options::concurrent_memtable_writes` (on by default), a group of more
+than one writer **inserts into the memtable in parallel**. After the single
+WAL write the leader hands each follower an `Arc` to the memtable and the
+sequence number of its first entry (contiguous, in queue order, matching the
+merged WAL record), inserts its own batch, and waits on a count-down latch.
+Only when every follower has counted down does it store the group's last
+sequence number (`Release`) and, if the memtable is full, flush; so the
+memtable is never switched while a follower is still inserting, and a reader
+never sees the visible number cover an entry that is not yet in the
+memtable. The latch's `Release` decrement and the leader's `Acquire` wait
+carry the followers' inserts to the publish; `ferrite-lsm/src/latch.rs` has
+loom models of this, with a negative control that publishes without waiting.
+A follower that panics counts down through a drop guard and marks the latch
+failed: the leader then sets the background error and publishes nothing, so
+the group's entries stay invisible and every later write fails. The group's
+drop guard also waits on the latch, so a panicking leader cannot hand on
+leadership while its followers are still inserting. Followers return only
+after the publish, so every writer reads its own write. With the option off,
+or in a group of one, the leader inserts the whole group itself.
+
+Until background threads arrive, flush and compaction run inline in the
+leader that filled the memtable.
 
 ## Extensibility toward SQL
 

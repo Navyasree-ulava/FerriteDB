@@ -53,6 +53,12 @@ pub struct Options {
     pub max_open_tables: usize,
     /// How WAL damage is handled when recovering.
     pub wal_recovery_mode: RecoveryMode,
+    /// Let the members of a write group insert their own batches into the
+    /// memtable in parallel, each on its own thread, after the group's single
+    /// WAL write. Off, the group leader inserts the whole group. The results
+    /// are the same either way; a group becomes visible to readers only once
+    /// every member's insert has finished.
+    pub concurrent_memtable_writes: bool,
 }
 
 impl Default for Options {
@@ -71,6 +77,7 @@ impl Default for Options {
             target_file_size: 32 * 1024 * 1024,
             max_open_tables: 500,
             wal_recovery_mode: RecoveryMode::default(),
+            concurrent_memtable_writes: true,
         }
     }
 }

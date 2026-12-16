@@ -19,6 +19,7 @@ mod compaction;
 mod db;
 mod db_iter;
 pub mod filename;
+mod latch;
 mod level_iter;
 mod merge;
 mod options;
@@ -29,6 +30,8 @@ mod table_cache;
 pub mod version_edit;
 pub mod version_set;
 
+#[cfg(test)]
+mod concurrent_insert_tests;
 #[cfg(test)]
 mod db_tests;
 #[cfg(test)]

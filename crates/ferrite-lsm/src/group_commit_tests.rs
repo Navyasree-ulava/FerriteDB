@@ -400,6 +400,65 @@ fn a_panicking_leader_hands_leadership_on_and_fails_its_group() {
     assert_eq!(db.get("leader").unwrap().as_deref(), Some(&b"v"[..]));
 }
 
+#[test]
+fn a_panicking_follower_insert_fails_the_group_without_publishing_it() {
+    let (_mem, gate, db) = open_gated(Options::default());
+    let results = run_behind_blocked_sync_then(&db, &gate, &[Durability::Sync; 8], || {
+        db.panic_in_follower_insert.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(db.concurrent_groups.load(Ordering::SeqCst), 1);
+    // The first follower led the second group and inserted its own batch;
+    // the seven behind it panicked half-way through theirs. The leader did
+    // not hang: it got an error, and so did nobody else (they panicked).
+    let panicked = results.iter().filter(|r| r.is_err()).count();
+    assert_eq!(panicked, 7);
+    let e = results[0].as_ref().unwrap().as_ref().unwrap_err();
+    assert!(e.to_string().contains("failed while inserting"), "{e}");
+    assert_eq!(db.queue_len(), 0);
+    // Nothing of the group became visible, though parts are in the memtable.
+    assert_eq!(db.super_version().1.get(), 1);
+    for i in 0..8 {
+        assert_eq!(db.get(format!("f{i}")).unwrap(), None, "f{i}");
+    }
+    assert_eq!(db.scan::<&str>(..).unwrap().count(), 1);
+    // And the database refuses writes from now on.
+    db.panic_in_follower_insert.store(false, Ordering::SeqCst);
+    let e = db.put("later", "v").unwrap_err();
+    assert!(e.to_string().contains("failed while inserting"), "{e}");
+    assert!(db.flush().is_err());
+    assert_eq!(db.get("leader").unwrap().as_deref(), Some(&b"v"[..]));
+}
+
+#[test]
+fn concurrent_memtable_writes_off_gives_the_same_results() {
+    let run = |concurrent: bool| {
+        let (mem, gate, db) = open_gated(Options {
+            concurrent_memtable_writes: concurrent,
+            ..Options::default()
+        });
+        let followers = [
+            Durability::Sync,
+            Durability::Buffered,
+            Durability::None,
+            Durability::Sync,
+        ];
+        let results = run_behind_blocked_sync(&db, &gate, &followers);
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        let groups = db.concurrent_groups.load(Ordering::SeqCst);
+        assert_eq!(groups, usize::from(concurrent));
+        let records: Vec<Vec<u8>> = wal_records(&mem)
+            .iter()
+            .map(|r| r.encoded().to_vec())
+            .collect();
+        let contents: Vec<_> = db.scan::<&str>(..).unwrap().map(Result::unwrap).collect();
+        (records, contents, db.super_version().1)
+    };
+    let on = run(true);
+    let off = run(false);
+    assert_eq!(on.1.len(), 5);
+    assert_eq!(on, off);
+}
+
 const THREADS: usize = 8;
 
 fn key(thread: usize, i: usize) -> String {

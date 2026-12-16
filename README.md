@@ -6,9 +6,10 @@ and MVCC. No existing database engine is used internally.
 
 > **Status: Phase 2 of [the roadmap](docs/ROADMAP.md).** Reads, writes, range
 > scans, crash recovery, leveled compaction, bloom filters and a block cache
-> work and are tested. Writes are serialized, flushes and compactions run
-> inside the writing call, and there is no MVCC API yet. Not ready for
-> production use.
+> work and are tested. Concurrent writers share WAL writes through group
+> commit and insert into the memtable in parallel; flushes and compactions
+> still run inside the writing call, and there is no MVCC API yet. Not ready
+> for production use.
 
 ```rust
 use ferritedb::{Db, Options};
