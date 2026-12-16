@@ -166,6 +166,11 @@ impl KvEngine for FerriteEngine {
             stall_micros: stats.stall_micros,
             slowdowns: stats.slowdowns,
             stops: stats.stops,
+            write_groups: stats.write_groups,
+            grouped_writers: stats.grouped_writers,
+            concurrent_insert_groups: stats.concurrent_insert_groups,
+            follower_wait_nanos: stats.follower_wait_nanos,
+            leader_latch_wait_nanos: stats.leader_latch_wait_nanos,
         })
     }
 

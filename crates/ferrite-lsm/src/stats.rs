@@ -45,6 +45,24 @@ pub struct Stats {
     /// or (writes only) for compaction to bring L0 below the stop trigger.
     /// Counted when the wait begins.
     pub stops: u64,
+    /// Write groups that wrote entries and were published. Flush requests
+    /// and groups that failed or had nothing to write are not counted.
+    pub write_groups: u64,
+    /// Writers committed by those groups, leaders included. Members rejected
+    /// by a conflict check are not counted. Divided by `write_groups`, this
+    /// is the mean group size.
+    pub grouped_writers: u64,
+    /// Those of `write_groups` whose members inserted into the memtable
+    /// concurrently.
+    pub concurrent_insert_groups: u64,
+    /// Nanoseconds followers spent blocked waiting for their leader, both to
+    /// be handed their insert and to be told the result. Their own insert
+    /// time is not included, nor is the wait of a writer that went on to lead
+    /// a group. A follower's waits are added when it receives its result.
+    pub follower_wait_nanos: u64,
+    /// Nanoseconds leaders spent waiting for their followers' concurrent
+    /// memtable inserts to finish, after doing their own.
+    pub leader_latch_wait_nanos: u64,
     /// Snapshots alive now (clones count separately).
     pub live_snapshots: usize,
     /// Sequence number of the oldest live snapshot. Compaction keeps every
@@ -98,6 +116,11 @@ pub(crate) struct Counters {
     pub(crate) stall_micros: AtomicU64,
     pub(crate) slowdowns: AtomicU64,
     pub(crate) stops: AtomicU64,
+    pub(crate) write_groups: AtomicU64,
+    pub(crate) grouped_writers: AtomicU64,
+    pub(crate) concurrent_insert_groups: AtomicU64,
+    pub(crate) follower_wait_nanos: AtomicU64,
+    pub(crate) leader_latch_wait_nanos: AtomicU64,
 }
 
 /// Adds to a counter. They are independent tallies, so order does not matter.
@@ -129,6 +152,11 @@ impl Counters {
             stall_micros: load(&self.stall_micros),
             slowdowns: load(&self.slowdowns),
             stops: load(&self.stops),
+            write_groups: load(&self.write_groups),
+            grouped_writers: load(&self.grouped_writers),
+            concurrent_insert_groups: load(&self.concurrent_insert_groups),
+            follower_wait_nanos: load(&self.follower_wait_nanos),
+            leader_latch_wait_nanos: load(&self.leader_latch_wait_nanos),
             live_snapshots: snapshots.0,
             oldest_snapshot: snapshots.1,
         }

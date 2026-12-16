@@ -183,6 +183,14 @@ them: `block_cache_hits`, `block_cache_misses`, `stall_micros`, `slowdowns`,
 `stops`, and per level `bytes_compacted` (compaction input read from that
 level), `tables_searched` and `filter_skips`.
 
+The write path adds `write_groups` (published group commits),
+`grouped_writers` (writers they committed, leaders included, so the ratio of
+the two is the mean group size), `concurrent_insert_groups` (groups whose
+members inserted into the memtable in parallel), `follower_wait_nanos` (time
+followers were blocked waiting for their leader, summed over threads) and
+`leader_latch_wait_nanos` (time leaders waited for their followers' inserts).
+Reports written before these counters existed do not have them.
+
 Background flushes and compactions, including ones the preload triggered, run
 during the timed phase and are counted. A compaction or stall is added when its
 counter is updated, so work still in flight at the end may be missing.

@@ -299,6 +299,71 @@ fn nine_writers_need_two_syncs() {
 }
 
 #[test]
+fn write_path_counters_match_known_groups() {
+    for concurrent in [true, false] {
+        let (_mem, gate, db) = open_gated(Options {
+            concurrent_memtable_writes: concurrent,
+            ..Options::default()
+        });
+        // A group of one (the blocked leader), then one group of eight. The
+        // pause makes sure the followers measurably wait.
+        let results = run_behind_blocked_sync_then(&db, &gate, &[Durability::Sync; 8], || {
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        assert!(results.iter().all(|r| matches!(r, Ok(Ok(())))));
+        let s = db.stats();
+        assert_eq!(s.write_groups, 2);
+        assert_eq!(s.grouped_writers, 9);
+        assert_eq!(s.concurrent_insert_groups, u64::from(concurrent));
+        assert!(s.follower_wait_nanos > 0);
+        if !concurrent {
+            assert_eq!(s.leader_latch_wait_nanos, 0);
+        }
+
+        // A lone writer is a group of one and waits for nobody.
+        put_with(&db, "alone", Durability::Sync).unwrap();
+        let after = db.stats();
+        assert_eq!(after.write_groups, 3);
+        assert_eq!(after.grouped_writers, 10);
+        assert_eq!(after.concurrent_insert_groups, s.concurrent_insert_groups);
+        assert_eq!(after.follower_wait_nanos, s.follower_wait_nanos);
+        assert_eq!(after.leader_latch_wait_nanos, s.leader_latch_wait_nanos);
+
+        // Flush requests are not write groups.
+        db.flush().unwrap();
+        assert_eq!(db.stats().write_groups, 3);
+    }
+}
+
+#[test]
+fn writers_that_end_up_leading_are_not_counted_as_followers() {
+    let (_mem, gate, db) = open_gated(Options::default());
+    // Neither queued writer can join the group ahead of it, so both wait in
+    // the queue and then lead a group of one.
+    let results = run_behind_blocked_sync(&db, &gate, &[Durability::Buffered, Durability::Sync]);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    let s = db.stats();
+    assert_eq!(s.write_groups, 3);
+    assert_eq!(s.grouped_writers, 3);
+    assert_eq!(s.concurrent_insert_groups, 0);
+    assert_eq!(s.follower_wait_nanos, 0);
+    assert_eq!(s.leader_latch_wait_nanos, 0);
+}
+
+#[test]
+fn a_failed_group_is_not_counted() {
+    let (_mem, gate, db) = open_gated(Options::default());
+    run_behind_blocked_sync_then(&db, &gate, &[Durability::Sync; 8], || {
+        gate.fail_from_now_on();
+    });
+    // Only the blocked leader's own group committed.
+    let s = db.stats();
+    assert_eq!(s.write_groups, 1);
+    assert_eq!(s.grouped_writers, 1);
+    assert_eq!(s.concurrent_insert_groups, 0);
+}
+
+#[test]
 fn a_sync_follower_does_not_join_a_buffered_leader() {
     let (mem, gate, db) = open_gated(Options::default());
     let results = run_behind_blocked_sync(&db, &gate, &[Durability::Buffered, Durability::Sync]);

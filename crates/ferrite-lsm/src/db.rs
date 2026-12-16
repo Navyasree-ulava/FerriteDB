@@ -721,10 +721,18 @@ impl DbInner {
             q.len() == 1
         };
         if !is_leader {
+            // Blocked time only: the insert between two waits is left out.
+            let mut waited = Duration::ZERO;
             loop {
-                match writer.wait() {
+                let start = Instant::now();
+                let wakeup = writer.wait();
+                waited += start.elapsed();
+                match wakeup {
                     // A leader committed our batch.
-                    Wakeup::Done(result) => return result.map(|()| None),
+                    Wakeup::Done(result) => {
+                        add(&self.counters.follower_wait_nanos, waited.as_nanos() as u64);
+                        return result.map(|()| None);
+                    }
                     Wakeup::Insert(task) => self.insert_as_follower(&writer, task),
                     Wakeup::Leader => break,
                 }
@@ -911,7 +919,8 @@ impl DbInner {
             let appended = log.wal.bytes_written() - before;
             add(&self.counters.wal_bytes_written, appended);
         }
-        if self.opts.concurrent_memtable_writes && inserters > 1 {
+        let concurrent = self.opts.concurrent_memtable_writes && inserters > 1;
+        if concurrent {
             // Each accepted member inserts its own batch on its own thread,
             // numbered as in the merged record. Followers get their own `Arc`
             // to the memtable; it cannot be switched anyway while we hold
@@ -938,7 +947,10 @@ impl DbInner {
                 m.set(Slot::Insert(task));
             }
             let leader_ok = apply_entries(&mem, first, batch.iter().take(leader_len)).is_ok();
+            let wait_start = Instant::now();
             let followers_ok = group_latch.wait();
+            let waited = wait_start.elapsed().as_nanos() as u64;
+            add(&self.counters.leader_latch_wait_nanos, waited);
             if !(leader_ok && followers_ok) {
                 let e = Error::from(std::io::Error::other(
                     "a write group member failed while inserting into the memtable",
@@ -962,6 +974,15 @@ impl DbInner {
             })
             .sum();
         add(&self.counters.user_bytes_written, user_bytes as u64);
+        let turned_away = rejected.iter().filter(|r| r.is_some()).count();
+        add(&self.counters.write_groups, 1);
+        add(
+            &self.counters.grouped_writers,
+            (members.len() - turned_away) as u64,
+        );
+        if concurrent {
+            add(&self.counters.concurrent_insert_groups, 1);
+        }
         log.last_seq = last;
         // After every member's memtable insert (the latch is at zero), so a
         // reader that sees `last` sees the whole group.

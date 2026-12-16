@@ -116,6 +116,16 @@ pub struct EngineSnapshot {
     pub slowdowns: u64,
     /// Blocking waits for a flush or compaction.
     pub stops: u64,
+    /// Published write groups.
+    pub write_groups: u64,
+    /// Writers committed by those groups.
+    pub grouped_writers: u64,
+    /// Write groups whose members inserted into the memtable concurrently.
+    pub concurrent_insert_groups: u64,
+    /// Nanoseconds followers spent blocked waiting for their leader.
+    pub follower_wait_nanos: u64,
+    /// Nanoseconds leaders spent waiting for followers' memtable inserts.
+    pub leader_latch_wait_nanos: u64,
 }
 
 /// What an engine's counters did during the timed phase. All fields are
@@ -143,6 +153,17 @@ pub struct EngineStats {
     pub slowdowns: u64,
     /// Blocking waits for a flush or compaction.
     pub stops: u64,
+    /// Published write groups.
+    pub write_groups: u64,
+    /// Writers committed by those groups, leaders included.
+    pub grouped_writers: u64,
+    /// Write groups whose members inserted into the memtable concurrently.
+    pub concurrent_insert_groups: u64,
+    /// Nanoseconds followers spent blocked waiting for their leader, summed
+    /// over threads.
+    pub follower_wait_nanos: u64,
+    /// Nanoseconds leaders spent waiting for followers' memtable inserts.
+    pub leader_latch_wait_nanos: u64,
 }
 
 impl EngineStats {
@@ -163,6 +184,17 @@ impl EngineStats {
             stall_micros: end.stall_micros.saturating_sub(start.stall_micros),
             slowdowns: end.slowdowns.saturating_sub(start.slowdowns),
             stops: end.stops.saturating_sub(start.stops),
+            write_groups: end.write_groups.saturating_sub(start.write_groups),
+            grouped_writers: end.grouped_writers.saturating_sub(start.grouped_writers),
+            concurrent_insert_groups: end
+                .concurrent_insert_groups
+                .saturating_sub(start.concurrent_insert_groups),
+            follower_wait_nanos: end
+                .follower_wait_nanos
+                .saturating_sub(start.follower_wait_nanos),
+            leader_latch_wait_nanos: end
+                .leader_latch_wait_nanos
+                .saturating_sub(start.leader_latch_wait_nanos),
             files_start: start.files,
             files_end: end.files,
         }
@@ -328,6 +360,11 @@ mod tests {
             stall_micros: 10,
             slowdowns: 1,
             stops: 0,
+            write_groups: 10,
+            grouped_writers: 15,
+            concurrent_insert_groups: 2,
+            follower_wait_nanos: 100,
+            leader_latch_wait_nanos: 40,
         };
         let end = EngineSnapshot {
             block_cache_hits: 25,
@@ -339,6 +376,11 @@ mod tests {
             stall_micros: 35,
             slowdowns: 1,
             stops: 2,
+            write_groups: 14,
+            grouped_writers: 27,
+            concurrent_insert_groups: 5,
+            follower_wait_nanos: 900,
+            leader_latch_wait_nanos: 45,
         };
         let stats = EngineStats::between(start, end);
         assert_eq!(
@@ -354,6 +396,11 @@ mod tests {
                 stall_micros: 25,
                 slowdowns: 0,
                 stops: 2,
+                write_groups: 4,
+                grouped_writers: 12,
+                concurrent_insert_groups: 3,
+                follower_wait_nanos: 800,
+                leader_latch_wait_nanos: 5,
             }
         );
 
