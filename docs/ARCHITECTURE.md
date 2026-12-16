@@ -161,8 +161,12 @@ level Ln (n ≥ 1) is a sorted run of non-overlapping tables with a size target
 10× the previous level. When a level exceeds its target, a table is merged
 into the overlapping tables of the next level.
 
-Only the newest version of each key survives a merge, and a tombstone is
-dropped once no deeper level can hold what it hides. Files replaced by a
+A merge is given the oldest sequence number that may still be read (today,
+the number visible when the compaction was picked). It keeps every version
+newer than that and the newest version at or below it; a tombstone that would
+be that newest version is dropped once no deeper level can hold what it hides.
+All versions of a key go to the same output file, so a key with many retained
+versions can push a file past the target size. Files replaced by a
 compaction stay on disk until no reader holds a version that lists them.
 
 `Db::stats` reports bytes written and compacted per level, because cutting
@@ -212,7 +216,8 @@ first and the sequence number second (`Acquire`), and writers install a
 SuperVersion only after every entry in its immutable parts is visible
 (memtable insert, then a `Release` store of the sequence number, then the
 swap). Loading in the reverse order can miss a key entirely, because
-compaction keeps only the newest version of each key. Point reads use an
+compaction discards versions that no read at or after the then-visible number
+can see. Point reads use an
 `arc-swap` guard, which avoids touching the reference count; scans hold an
 owned `Arc`. Why guards are safe with `Weak`-based obsolete-file tracking,
 and the loom models of the protocol (including a negative control with the
@@ -261,7 +266,8 @@ They take only the `state` lock and release it for all table I/O.
   memtable was frozen (with several immutable memtables, older WALs are
   obsolete but the next memtable's WAL is not) and whose last sequence is
   the visible one. Flushes are FIFO on one thread, so L0 order is file
-  number order.
+  number order. Flush never deduplicates: it writes every entry of the
+  memtable, and only compaction discards versions.
 * **Compaction** picks under the lock, merges without it and applies under
   it again. Only this thread removes files from a version and a flush only
   adds L0 files, so a picked compaction's inputs stay valid while it runs.

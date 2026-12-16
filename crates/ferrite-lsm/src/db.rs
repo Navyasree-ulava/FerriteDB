@@ -1015,7 +1015,11 @@ impl DbInner {
                     // it lists from being deleted.
                     let picked =
                         compaction::pick(&st.versions.current(), &self.opts, &st.compact_pointers);
-                    if let Some(c) = picked {
+                    if let Some(mut c) = picked {
+                        // There are no snapshots yet, and a new read starts
+                        // at or after the visible number.
+                        c.smallest_snapshot = SeqNo::new(self.read.visible_seq())
+                            .expect("the visible number came from a SeqNo");
                         break c;
                     }
                 }
@@ -1406,6 +1410,11 @@ fn apply_entries<'a>(
 
 /// Writes `mem` to table `number` and returns its metadata. The table file
 /// is synced; its directory entry is not.
+///
+/// Invariant: flush never deduplicates. Every entry of `mem` is written,
+/// including older versions and tombstones; which versions can be discarded
+/// is decided only by compaction, which knows the oldest sequence number
+/// still being read.
 fn write_level0_table(
     fs: &dyn FileSystem,
     dir: &Path,

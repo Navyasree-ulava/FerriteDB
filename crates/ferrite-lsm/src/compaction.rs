@@ -6,10 +6,12 @@
 //! over its limit has one file (all files, for L0) merged with the files it
 //! overlaps in the next level.
 //!
-//! Merging keeps only the newest version of each key. That is safe because a
-//! reader keeps the version it started with, and so the old files, and reads
-//! at a sequence number no older than anything in them. A tombstone is also
-//! dropped once no deeper level could hold something it hides.
+//! Merging keeps every version a read at or after the compaction's
+//! `smallest_snapshot` can see: all versions newer than it, and the newest
+//! one at or below it. A tombstone that is the newest version at or below it
+//! is also dropped once no deeper level could hold something it hides. Reads
+//! already running are unaffected: a reader keeps the version it started
+//! with, and so the old files.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use std::sync::Arc;
 use ferrite_core::fs::FileSystem;
 use ferrite_core::iter::InternalIterator;
 use ferrite_core::key::ParsedInternalKey;
-use ferrite_core::{Error, InternalKey, Result, ValueKind};
+use ferrite_core::{Error, InternalKey, Result, SeqNo, ValueKind};
 use ferrite_sstable::{TableBuilder, TableOptions};
 
 use crate::NUM_LEVELS;
@@ -42,6 +44,9 @@ pub(crate) struct Compaction {
     pub(crate) next_inputs: Vec<Arc<FileMetaData>>,
     /// Files below `level + 1`, which hold older data than the inputs.
     deeper: Vec<Arc<FileMetaData>>,
+    /// No read of the output will use a sequence number below this. Zero,
+    /// which discards nothing, until the caller of [`pick`] sets it.
+    pub(crate) smallest_snapshot: SeqNo,
 }
 
 /// Byte limit of a level below L0.
@@ -106,6 +111,7 @@ pub(crate) fn pick(
         inputs,
         next_inputs,
         deeper,
+        smallest_snapshot: SeqNo::ZERO,
     })
 }
 
@@ -147,8 +153,11 @@ impl Compaction {
 /// Input entries merged between checks of [`Outputs::stop`].
 const STOP_CHECK_INTERVAL: usize = 4096;
 
-/// Writes the sorted output of a compaction, starting a new file whenever the
-/// current one reaches the target size.
+/// Writes the sorted output of a compaction, starting a new file once the
+/// current one has reached the target size and the user key changes. All
+/// versions of a key go to one file, because a read searches only one file
+/// per level below L0, so a key with many retained versions can make a file
+/// much larger than the target.
 pub(crate) struct Outputs<'a> {
     pub(crate) fs: &'a dyn FileSystem,
     pub(crate) dir: &'a Path,
@@ -206,8 +215,13 @@ impl Outputs<'_> {
         };
         let mut outputs = Vec::new();
         let mut open: Option<(u64, TableBuilder)> = None;
-        // The user key whose newest version has been dealt with.
-        let mut last_user_key: Option<Vec<u8>> = None;
+        let smallest = c.smallest_snapshot.get();
+        // The user key of the previous input entry, and that entry's sequence
+        // number (`u64::MAX`, above any snapshot, if it had another key).
+        let mut current_key: Option<Vec<u8>> = None;
+        let mut last_seq_for_key = u64::MAX;
+        // The user key of the last entry written.
+        let mut last_written: Vec<u8> = Vec::new();
         let mut seen = 0usize;
         while input.valid() {
             seen += 1;
@@ -216,21 +230,37 @@ impl Outputs<'_> {
             }
             let parsed = ParsedInternalKey::parse(input.key())
                 .ok_or_else(|| Error::corruption("malformed key during compaction"))?;
-            // Versions of a key arrive newest first; the rest are obsolete.
-            if last_user_key.as_deref() == Some(parsed.user_key) {
+            // Versions of a key arrive newest first.
+            if current_key.as_deref() != Some(parsed.user_key) {
+                current_key = Some(parsed.user_key.to_vec());
+                last_seq_for_key = u64::MAX;
+            }
+            let seq = parsed.seqno.get();
+            let drop_entry = if last_seq_for_key <= smallest {
+                // A newer version is visible to every read that could see
+                // this one.
+                true
+            } else {
+                // Every read sees this tombstone or something newer, and
+                // there is nothing below the output for it to hide. What it
+                // hides in the inputs is dropped by the case above.
+                parsed.kind == ValueKind::Delete
+                    && seq <= smallest
+                    && c.is_bottom_for(parsed.user_key)
+            };
+            // Also for a dropped entry: the older versions a dropped
+            // tombstone hides must be dropped too, or they would reappear.
+            last_seq_for_key = seq;
+            if drop_entry {
                 input.next();
                 continue;
             }
-            last_user_key = Some(parsed.user_key.to_vec());
-            if parsed.kind == ValueKind::Delete && c.is_bottom_for(parsed.user_key) {
-                input.next();
-                continue;
-            }
-            // Each entry written is a new user key, so any point is a safe
-            // place to split: files in a level never share a key.
-            let full = open
-                .as_ref()
-                .is_some_and(|(_, b)| b.estimated_size() >= self.opts.target_file_size);
+            // Split only between user keys: files in a level below L0 must
+            // not share one.
+            let full = open.as_ref().is_some_and(|(_, b)| {
+                b.estimated_size() >= self.opts.target_file_size
+                    && parsed.user_key != last_written.as_slice()
+            });
             if full {
                 let (number, builder) = open.take().expect("checked above");
                 outputs.push(finish(number, builder)?);
@@ -246,6 +276,10 @@ impl Outputs<'_> {
             }
             let (_, builder) = open.as_mut().expect("opened above");
             builder.add(input.key(), input.value())?;
+            if last_written != parsed.user_key {
+                last_written.clear();
+                last_written.extend_from_slice(parsed.user_key);
+            }
             input.next();
         }
         input.status()?;
@@ -274,7 +308,11 @@ pub(crate) fn finish(number: u64, builder: TableBuilder) -> Result<FileMetaData>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrite_core::{SeqNo, ValueKind};
+    use crate::version_set::VersionSet;
+    use ferrite_core::fs::MemFs;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
 
     fn file(number: u64, size: u64, smallest: &str, largest: &str) -> Arc<FileMetaData> {
         let key =
@@ -351,6 +389,231 @@ mod tests {
         assert!(!c.is_bottom_for(b"f"));
         assert!(c.is_bottom_for(b"c"));
         assert!(c.is_bottom_for(b"g"));
+    }
+
+    /// (user key, sequence number, kind). Values are derived from the first two.
+    type Entry = (Vec<u8>, u64, ValueKind);
+
+    fn value_of(key: &[u8], seq: u64, kind: ValueKind) -> Vec<u8> {
+        match kind {
+            ValueKind::Put => [key, b"@", seq.to_string().as_bytes()].concat(),
+            ValueKind::Delete => Vec::new(),
+        }
+    }
+
+    /// Internal key order: user keys ascending, then newest first.
+    fn sort(entries: &mut [Entry]) {
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    }
+
+    /// Runs a real merge in memory. `tables` are the input files, each sorted
+    /// and not empty. Returns the version set with the edit applied, and the
+    /// entries of each output file.
+    fn run_merge(
+        tables: &[Vec<Entry>],
+        smallest: u64,
+        bottom: bool,
+        opts: &Options,
+    ) -> (Arc<Version>, Vec<Vec<Entry>>) {
+        let fs = Arc::new(MemFs::new());
+        let dir = Path::new("/db");
+        fs.create_dir_all(dir).unwrap();
+        let mut versions = VersionSet::create(fs.clone(), dir).unwrap();
+        let table_opts = TableOptions {
+            block_size: opts.block_size,
+            ..TableOptions::default()
+        };
+        let mut edit = VersionEdit::default();
+        let mut inputs = Vec::new();
+        for entries in tables {
+            let number = versions.new_file_number();
+            let path = dir.join(FileKind::Table(number).file_name());
+            let mut builder = TableBuilder::new(fs.create(&path).unwrap(), table_opts);
+            for (key, seq, kind) in entries {
+                let ikey = InternalKey::new(key, SeqNo::new(*seq).unwrap(), *kind);
+                builder
+                    .add(ikey.as_bytes(), &value_of(key, *seq, *kind))
+                    .unwrap();
+            }
+            let meta = finish(number, builder).unwrap();
+            inputs.push(Arc::new(meta.clone()));
+            edit.new_files.push((0, meta));
+        }
+        versions.log_and_apply(edit).unwrap();
+
+        let deeper = if bottom {
+            Vec::new()
+        } else {
+            vec![Arc::new(FileMetaData {
+                number: u64::MAX,
+                file_size: 1,
+                smallest: InternalKey::new(b"", SeqNo::ZERO, ValueKind::Put),
+                largest: InternalKey::new(&[0xff], SeqNo::ZERO, ValueKind::Put),
+            })]
+        };
+        let c = Compaction {
+            level: 0,
+            inputs,
+            next_inputs: Vec::new(),
+            deeper,
+            smallest_snapshot: SeqNo::new(smallest).unwrap(),
+        };
+        let cache = TableCache::new(fs.clone(), dir.to_path_buf(), 16, None);
+        let outputs = Outputs {
+            fs: fs.as_ref(),
+            dir,
+            opts,
+            new_file_number: &mut || versions.new_file_number(),
+            stop: &|| false,
+        }
+        .merge(&c, &cache)
+        .unwrap();
+
+        let mut files = Vec::new();
+        for f in &outputs {
+            let mut it = cache.get(f.number).unwrap().iter();
+            it.seek_to_first();
+            let mut entries = Vec::new();
+            while it.valid() {
+                let p = ParsedInternalKey::parse(it.key()).unwrap();
+                assert_eq!(it.value(), value_of(p.user_key, p.seqno.get(), p.kind));
+                entries.push((p.user_key.to_vec(), p.seqno.get(), p.kind));
+                it.next();
+            }
+            it.status().unwrap();
+            files.push(entries);
+        }
+        // Rejected if two output files share a user key.
+        versions.log_and_apply(c.edit(outputs)).unwrap();
+        (versions.current(), files)
+    }
+
+    /// What a merge should keep, stated per key rather than as a scan.
+    fn reference(input: &[Entry], smallest: u64, bottom: bool) -> Vec<Entry> {
+        let mut by_key: BTreeMap<&[u8], Vec<&Entry>> = BTreeMap::new();
+        for e in input {
+            by_key.entry(&e.0).or_default().push(e);
+        }
+        let mut kept = Vec::new();
+        for versions in by_key.values() {
+            kept.extend(versions.iter().filter(|e| e.1 > smallest).copied().cloned());
+            let base = versions
+                .iter()
+                .filter(|e| e.1 <= smallest)
+                .max_by_key(|e| e.1);
+            let base = base.filter(|e| !(bottom && e.2 == ValueKind::Delete));
+            kept.extend(base.copied().cloned());
+        }
+        sort(&mut kept);
+        kept
+    }
+
+    /// The newest version of `key` at or below `seq`.
+    fn read(entries: &[Entry], key: &[u8], seq: u64) -> Option<(u64, ValueKind)> {
+        entries
+            .iter()
+            .filter(|e| e.0 == key && e.1 <= seq)
+            .map(|e| (e.1, e.2))
+            .max_by_key(|e| e.0)
+    }
+
+    fn small_blocks(target_file_size: u64) -> Options {
+        Options {
+            block_size: 64,
+            target_file_size,
+            ..Options::default()
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn merge_matches_reference_and_preserves_reads(
+            // The index gives the sequence number, so numbers are unique.
+            writes in vec((0u8..4, any::<bool>(), 0usize..3), 1..60),
+            smallest in 0u64..65,
+            bottom in any::<bool>(),
+            target in prop_oneof![Just(1u64), 40u64..300, Just(1 << 20)],
+        ) {
+            let mut tables: Vec<Vec<Entry>> = vec![Vec::new(); 3];
+            let mut input: Vec<Entry> = Vec::new();
+            for (i, &(key, delete, table)) in writes.iter().enumerate() {
+                let kind = if delete { ValueKind::Delete } else { ValueKind::Put };
+                let entry = (vec![b'a' + key], i as u64 + 1, kind);
+                tables[table].push(entry.clone());
+                input.push(entry);
+            }
+            tables.retain(|t| !t.is_empty());
+            tables.iter_mut().for_each(|t| sort(t));
+
+            let (_, files) = run_merge(&tables, smallest, bottom, &small_blocks(target));
+            for pair in files.windows(2) {
+                prop_assert!(pair[0].last().unwrap().0 < pair[1][0].0);
+            }
+            let output = files.concat();
+            prop_assert_eq!(&output, &reference(&input, smallest, bottom));
+
+            for key in 0u8..4 {
+                let key = [b'a' + key];
+                for seq in smallest..=smallest.max(writes.len() as u64 + 1) {
+                    let mut before = read(&input, &key, seq);
+                    let mut after = read(&output, &key, seq);
+                    if bottom {
+                        // Nothing is below, so a tombstone reads as absent.
+                        before = before.filter(|e| e.1 == ValueKind::Put);
+                        after = after.filter(|e| e.1 == ValueKind::Put);
+                    }
+                    prop_assert_eq!(before, after, "key {:?} at {}", key, seq);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_tombstone_takes_what_it_hides_with_it() {
+        let input = vec![
+            (b"k".to_vec(), 9, ValueKind::Delete),
+            (b"k".to_vec(), 5, ValueKind::Put),
+        ];
+        let (version, files) =
+            run_merge(std::slice::from_ref(&input), 10, true, &Options::default());
+        assert!(files.is_empty());
+        assert_eq!(version.num_files(), 0);
+    }
+
+    #[test]
+    fn tombstone_newer_than_the_snapshot_keeps_what_it_hides() {
+        let input = vec![
+            (b"k".to_vec(), 9, ValueKind::Delete),
+            (b"k".to_vec(), 5, ValueKind::Put),
+        ];
+        let (_, files) = run_merge(std::slice::from_ref(&input), 7, true, &Options::default());
+        assert_eq!(files.concat(), input);
+    }
+
+    #[test]
+    fn versions_of_a_key_are_never_split_across_files() {
+        let mut input: Vec<Entry> = (1..=500)
+            .map(|seq| (b"m".to_vec(), seq, ValueKind::Put))
+            .collect();
+        input.push((b"a".to_vec(), 501, ValueKind::Put));
+        input.push((b"z".to_vec(), 502, ValueKind::Put));
+        sort(&mut input);
+
+        let opts = small_blocks(128);
+        let (version, files) = run_merge(std::slice::from_ref(&input), 0, false, &opts);
+        assert_eq!(files.concat(), input, "every version is kept");
+        assert!(files.len() > 1, "the output was split");
+        for pair in version.files[1].windows(2) {
+            assert!(pair[0].largest.user_key() < pair[1].smallest.user_key());
+        }
+        assert!(
+            version.files[1]
+                .iter()
+                .any(|f| f.file_size > 10 * opts.target_file_size),
+            "the hot key overflows the target size"
+        );
     }
 
     #[test]

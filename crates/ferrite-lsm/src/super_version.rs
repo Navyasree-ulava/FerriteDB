@@ -22,8 +22,8 @@
 //! read. A memtable write at or below `s` that *is* in `S` is visible,
 //! because the memtable insert happens before the release store of the number.
 //!
-//! The reverse order is wrong. Compaction keeps only the newest version of
-//! each key, so a reader that loads an old number and then a SuperVersion
+//! The reverse order is wrong. Compaction discards versions that no read at
+//! or after the then-visible number can see, so a reader that loads an old number and then a SuperVersion
 //! installed by a later compaction can find that the version it needs was
 //! discarded while the newer one is invisible to it: the key seems absent.
 //! The loom models below check both orders.

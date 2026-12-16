@@ -373,6 +373,33 @@ mod tests {
     }
 
     #[test]
+    fn files_sharing_a_user_key_below_level_0_are_corruption() {
+        let (fs, dir) = setup();
+        let mut vs = VersionSet::create(fs, &dir).unwrap();
+        let file = |number, smallest: (&[u8], u64), largest: (&[u8], u64)| {
+            let k = |(key, seq): (&[u8], u64)| {
+                InternalKey::new(key, SeqNo::new(seq).unwrap(), ValueKind::Put)
+            };
+            FileMetaData {
+                number,
+                file_size: 100,
+                smallest: k(smallest),
+                largest: k(largest),
+            }
+        };
+        // Disjoint as internal keys, but both hold a version of "m".
+        let edit = VersionEdit {
+            new_files: vec![
+                (1, file(10, (b"a", 1), (b"m", 9))),
+                (1, file(11, (b"m", 5), (b"z", 2))),
+            ],
+            ..VersionEdit::default()
+        };
+        assert!(vs.log_and_apply(edit).unwrap_err().is_corruption());
+        assert_eq!(vs.current().num_files(), 0);
+    }
+
+    #[test]
     fn crash_keeps_every_synced_edit() {
         for mode in [CrashMode::DropUnsynced, CrashMode::TornTail { seed: 3 }] {
             let (fs, dir) = setup();
