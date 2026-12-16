@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use crate::report::EngineSnapshot;
 use crate::{BenchResult, Durability};
 
 mod btreemap;
@@ -46,6 +47,11 @@ pub trait KvEngine: Send + Sync {
     /// attempts were aborted by a conflict.
     fn read_modify_write_txn(&self, _key: &[u8], _value: &[u8]) -> BenchResult<(bool, u64)> {
         Err("this engine adapter does not support transactions".into())
+    }
+    /// The engine's internal counters now, if it exposes any. Never called
+    /// inside the timed window.
+    fn stats_snapshot(&self) -> Option<EngineSnapshot> {
+        None
     }
     /// Makes all previous writes durable.
     fn flush(&self) -> BenchResult<()>;

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Durability;
 use crate::metrics::{IoWriteCounter, LatencySummary};
@@ -18,7 +18,8 @@ use crate::workload::Workload;
 /// silently compared with new ones.
 ///
 /// Version 2 added `threads`; version 1 runs were all single-threaded.
-pub const SCHEMA_VERSION: u32 = 2;
+/// Version 3 added `engine_stats`.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Everything measured in one run.
 #[derive(Debug, Clone, Serialize)]
@@ -78,8 +79,87 @@ pub struct Report {
     pub disk_bytes: u64,
     /// Peak resident set size of the whole process (including preload).
     pub peak_rss_bytes: Option<u64>,
+    /// Engine-internal counters for the timed phase, from engines that expose
+    /// them (currently only FerriteDB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_stats: Option<EngineStats>,
     /// Host and build information.
     pub env: EnvInfo,
+}
+
+/// An engine's counters at one moment: totals since it was opened, except
+/// `files`. Per-level vectors start at L0.
+#[derive(Debug, Clone, Default)]
+pub struct EngineSnapshot {
+    /// Block cache lookups that hit.
+    pub block_cache_hits: u64,
+    /// Block cache lookups that missed.
+    pub block_cache_misses: u64,
+    /// Live table files per level.
+    pub files: Vec<usize>,
+    /// Bytes consumed as compaction input, per level.
+    pub bytes_compacted: Vec<u64>,
+    /// Point lookups that searched a table, per level.
+    pub tables_searched: Vec<u64>,
+    /// Point lookups that a bloom filter kept from searching a table, per level.
+    pub filter_skips: Vec<u64>,
+    /// Microseconds spent delayed or blocked by backpressure.
+    pub stall_micros: u64,
+    /// Delays from the L0 slowdown trigger.
+    pub slowdowns: u64,
+    /// Blocking waits for a flush or compaction.
+    pub stops: u64,
+}
+
+/// What an engine's counters did during the timed phase. All fields are
+/// differences between the two snapshots, except the two file counts.
+/// Per-level vectors start at L0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStats {
+    /// Block cache lookups that hit.
+    pub block_cache_hits: u64,
+    /// Block cache lookups that missed.
+    pub block_cache_misses: u64,
+    /// Live table files per level when the timed phase started.
+    pub files_start: Vec<usize>,
+    /// Live table files per level when the timed phase ended.
+    pub files_end: Vec<usize>,
+    /// Bytes consumed as compaction input, per level.
+    pub bytes_compacted: Vec<u64>,
+    /// Point lookups that searched a table, per level.
+    pub tables_searched: Vec<u64>,
+    /// Point lookups that a bloom filter kept from searching a table, per level.
+    pub filter_skips: Vec<u64>,
+    /// Microseconds spent delayed or blocked by backpressure.
+    pub stall_micros: u64,
+    /// Delays from the L0 slowdown trigger.
+    pub slowdowns: u64,
+    /// Blocking waits for a flush or compaction.
+    pub stops: u64,
+}
+
+impl EngineStats {
+    /// The change from `start` to `end`.
+    pub fn between(start: EngineSnapshot, end: EngineSnapshot) -> Self {
+        let levels = |before: &[u64], after: &[u64]| {
+            let pairs = before.iter().zip(after);
+            pairs.map(|(b, a)| a.saturating_sub(*b)).collect()
+        };
+        EngineStats {
+            block_cache_hits: end.block_cache_hits.saturating_sub(start.block_cache_hits),
+            block_cache_misses: end
+                .block_cache_misses
+                .saturating_sub(start.block_cache_misses),
+            bytes_compacted: levels(&start.bytes_compacted, &end.bytes_compacted),
+            tables_searched: levels(&start.tables_searched, &end.tables_searched),
+            filter_skips: levels(&start.filter_skips, &end.filter_skips),
+            stall_micros: end.stall_micros.saturating_sub(start.stall_micros),
+            slowdowns: end.slowdowns.saturating_sub(start.slowdowns),
+            stops: end.stops.saturating_sub(start.stops),
+            files_start: start.files,
+            files_end: end.files,
+        }
+    }
 }
 
 /// Where and how the benchmark binary ran.
@@ -219,6 +299,87 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_stats_round_trip_through_a_report() {
+        let start = EngineSnapshot {
+            block_cache_hits: 5,
+            block_cache_misses: 2,
+            files: vec![3, 0],
+            bytes_compacted: vec![100, 0],
+            tables_searched: vec![7, 1],
+            filter_skips: vec![4, 0],
+            stall_micros: 10,
+            slowdowns: 1,
+            stops: 0,
+        };
+        let end = EngineSnapshot {
+            block_cache_hits: 25,
+            block_cache_misses: 5,
+            files: vec![0, 2],
+            bytes_compacted: vec![400, 50],
+            tables_searched: vec![17, 9],
+            filter_skips: vec![4, 6],
+            stall_micros: 35,
+            slowdowns: 1,
+            stops: 2,
+        };
+        let stats = EngineStats::between(start, end);
+        assert_eq!(
+            stats,
+            EngineStats {
+                block_cache_hits: 20,
+                block_cache_misses: 3,
+                files_start: vec![3, 0],
+                files_end: vec![0, 2],
+                bytes_compacted: vec![300, 50],
+                tables_searched: vec![10, 8],
+                filter_skips: vec![0, 6],
+                stall_micros: 25,
+                slowdowns: 0,
+                stops: 2,
+            }
+        );
+
+        let mut report = Report {
+            schema_version: SCHEMA_VERSION,
+            engine: "ferritedb".into(),
+            workload: Workload::Readrandom,
+            num_keys: 1,
+            ops: 1,
+            key_size: 16,
+            value_size: 1,
+            scan_len: 1,
+            durability: Durability::Buffered,
+            seed: 0,
+            threads: 1,
+            txn: false,
+            aborts: 0,
+            load_secs: None,
+            elapsed_secs: 1.0,
+            throughput_ops_per_sec: 1.0,
+            final_flush_secs: 0.0,
+            latency: BTreeMap::new(),
+            reads_found: 0,
+            reads_total: 0,
+            user_bytes_written: 0,
+            io_write: None,
+            write_amplification: None,
+            disk_bytes: 0,
+            peak_rss_bytes: None,
+            engine_stats: Some(stats.clone()),
+            env: EnvInfo::collect(),
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["schema_version"], 3);
+        let back: EngineStats = serde_json::from_value(value["engine_stats"].clone()).unwrap();
+        assert_eq!(back, stats);
+
+        report.engine_stats = None;
+        let value = serde_json::to_value(&report).unwrap();
+        assert!(value.get("engine_stats").is_none());
+    }
 
     #[test]
     fn humanize() {

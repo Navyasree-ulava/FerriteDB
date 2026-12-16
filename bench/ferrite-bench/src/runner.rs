@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::engines::{self, KvEngine};
 use crate::metrics::{self, LatencyRecorder};
-use crate::report::{EnvInfo, Report, SCHEMA_VERSION};
+use crate::report::{EngineStats, EnvInfo, Report, SCHEMA_VERSION};
 use crate::rng::Rng;
 use crate::workload::{KEY_SIZE, Op, OpGenerator, Workload, make_key, thread_seed};
 use crate::{BenchResult, Durability};
@@ -245,6 +245,8 @@ fn run_with(
         })
         .collect();
 
+    // Both stats snapshots are taken outside the timed window.
+    let stats_before = engine.stats_snapshot();
     let io_before = metrics::io_write_bytes();
     let barrier = Barrier::new(threads);
     let failed = AtomicBool::new(false);
@@ -275,6 +277,10 @@ fn run_with(
         }
         spans.into_iter().collect::<BenchResult<Vec<_>>>()
     })?;
+    // Before the final flush, which is not part of the timed phase.
+    let engine_stats = stats_before
+        .zip(engine.stats_snapshot())
+        .map(|(start, end)| EngineStats::between(start, end));
     // From the barrier release (the first thread out of it) until the last
     // thread finishes.
     let released = spans.iter().map(|s| s.0).min().expect("threads > 0");
@@ -359,6 +365,7 @@ fn run_with(
         write_amplification,
         disk_bytes,
         peak_rss_bytes,
+        engine_stats,
         env: EnvInfo::collect(),
     })
 }
@@ -452,6 +459,25 @@ mod tests {
         };
         let e = run(&c).unwrap_err().to_string();
         assert!(e.contains("ycsb-f workload"), "{e}");
+    }
+
+    #[test]
+    fn ferritedb_reports_cache_activity_on_flushed_data() {
+        let c = RunConfig {
+            engine: "ferritedb".into(),
+            ..cfg(Workload::Readrandom)
+        };
+        let stats = run(&c).unwrap().engine_stats.unwrap();
+        assert!(stats.block_cache_hits > 0, "{stats:?}");
+        assert!(stats.block_cache_misses > 0, "{stats:?}");
+        assert!(stats.files_start.iter().sum::<usize>() > 0, "{stats:?}");
+        assert!(stats.tables_searched.iter().sum::<u64>() > 0, "{stats:?}");
+    }
+
+    #[test]
+    fn engines_without_stats_report_none() {
+        let r = run(&cfg(Workload::Readrandom)).unwrap();
+        assert!(r.engine_stats.is_none());
     }
 
     type Map = BTreeMap<Vec<u8>, Vec<u8>>;

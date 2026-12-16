@@ -150,6 +150,21 @@ be labeled as such.
 * **Correctness check:** `reads_found` must equal `reads_total` for workloads
   that only read preloaded keys. Otherwise the run is invalid.
 
+### Engine statistics
+
+From schema 3, FerriteDB reports carry `engine_stats`, for diagnosing a result;
+the field is absent for other engines. It covers the timed phase only: counters
+are read just before it starts and just after the last client thread finishes,
+before the final flush. `files_start` and `files_end` are table files per level
+(L0 first) at those two moments. Everything else is the difference between
+them: `block_cache_hits`, `block_cache_misses`, `stall_micros`, `slowdowns`,
+`stops`, and per level `bytes_compacted` (compaction input read from that
+level), `tables_searched` and `filter_skips`.
+
+Background flushes and compactions, including ones the preload triggered, run
+during the timed phase and are counted. A compaction or stall is added when its
+counter is updated, so work still in flight at the end may be missing.
+
 ## Rules for publishable results
 
 1. **Release build** (`--release`). Reports from debug builds are flagged and

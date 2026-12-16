@@ -14,6 +14,7 @@ use std::path::Path;
 use ferritedb::{Db, Options, WriteBatch};
 
 use super::KvEngine;
+use crate::report::EngineSnapshot;
 use crate::{BenchResult, Durability};
 
 const LOAD_BATCH: usize = 10_000;
@@ -94,6 +95,23 @@ impl KvEngine for FerriteEngine {
         }
         self.db.write_with(&batch, ferritedb::Durability::None)?;
         self.flush()
+    }
+
+    fn stats_snapshot(&self) -> Option<EngineSnapshot> {
+        let stats = self.db.stats();
+        let (hits, misses) = self.db.block_cache_hits_and_misses();
+        let levels = &stats.levels;
+        Some(EngineSnapshot {
+            block_cache_hits: hits,
+            block_cache_misses: misses,
+            files: levels.iter().map(|l| l.files).collect(),
+            bytes_compacted: levels.iter().map(|l| l.bytes_compacted).collect(),
+            tables_searched: levels.iter().map(|l| l.tables_searched).collect(),
+            filter_skips: levels.iter().map(|l| l.filter_skips).collect(),
+            stall_micros: stats.stall_micros,
+            slowdowns: stats.slowdowns,
+            stops: stats.stops,
+        })
     }
 
     fn flush(&self) -> BenchResult<()> {
