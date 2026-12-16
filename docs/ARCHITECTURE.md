@@ -81,11 +81,15 @@ held), so it stays correct after its `Snapshot` is dropped.
 
 Atomic multi-key writes (`WriteBatch`) take a contiguous range of sequence
 numbers and are published together, by advancing the visible sequence number
-once the whole batch is in the memtable. Optimistic transactions (Phase 4)
-build on this: read at a snapshot, then validate at commit that no key
-written, or read with `get_for_update`, was written by anyone after the
-snapshot (first committer wins; see
-[Conflict validation](#conflict-validation)).
+once the whole batch is in the memtable. Optimistic transactions build on
+this: read at a snapshot, then validate at commit that no key written, or read
+with `get_for_update`, was written by anyone after the snapshot (first
+committer wins; see [Conflict validation](#conflict-validation)).
+
+Isolation is snapshot isolation, which is weaker than serializability. Write
+skew is possible unless the keys a decision depends on are read with
+`get_for_update`. `get_for_update` does not prevent phantoms: a key another
+transaction inserts into a range that a `scan` read is not detected.
 
 ## Write path
 
@@ -394,8 +398,9 @@ The storage engine stays a sorted byte-string map; SQL is a layer above it:
   (`table_id | pk`) and secondary indexes (`index_id | cols | pk`).
 * **Keyspaces / column families**: independent trees sharing one WAL, with
   atomic writes across them, for catalog vs. data vs. index separation.
-* **Snapshots and optimistic transactions** provide the isolation a SQL
-  layer needs.
+* **Snapshots and optimistic transactions** provide snapshot isolation. That
+  is weaker than serializability (write skew is possible), so a SQL layer
+  that needs serializable transactions needs more than this.
 * A future `ferrite-sql` crate depends only on the `ferritedb` public API.
 
 ## Crate map

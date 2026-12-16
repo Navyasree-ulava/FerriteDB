@@ -1,6 +1,6 @@
 //! The LSM-tree: ties the WAL, memtables and SSTables into a database.
 //!
-//! # Responsibilities, by phase (1 and 2 are done)
+//! # Responsibilities, by phase (Phases 1 to 4 are done)
 //!
 //! * **Phase 1:** directory layout ([`filename`]), MANIFEST (a log of
 //!   `VersionEdit`s describing which SSTables exist at which level), the
@@ -8,12 +8,12 @@
 //!   replay the MANIFEST, then replay WAL files newer than the last flush.
 //! * **Phase 2:** leveled compaction, tombstone garbage collection, merging
 //!   iterators across memtables and levels, write-amplification accounting.
-//! * **Phase 3 (in progress):** a `SuperVersion` (memtable + immutable
+//! * **Phase 3:** a `SuperVersion` (memtable + immutable
 //!   memtables + current version) published with an atomic pointer swap so
 //!   reads never take a lock; group commit; one background flush thread and
 //!   one background compaction thread (see the `db` module docs for the
-//!   locking and shutdown rules); write stalls still to come.
-//! * **Phase 4 (in progress):** snapshots ([`Snapshot`]) that pin a
+//!   locking and shutdown rules); write stalls and backpressure.
+//! * **Phase 4:** snapshots ([`Snapshot`]) that pin a
 //!   sequence number and keep the versions they can see alive through
 //!   compaction (see the `snapshot` module docs), and optimistic
 //!   transactions ([`Transaction`]) on top of them.

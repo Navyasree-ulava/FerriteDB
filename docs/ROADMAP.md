@@ -76,7 +76,10 @@ which is left for the profile-driven work in Phase 5.
   linearizability-style stress tests; a process-kill crash loop on real disk
 - **Benchmark:** thread scaling 1→N for fill and YCSB A
 
-## Phase 4: MVCC
+## Phase 4: MVCC ✅
+
+Done: snapshots, snapshot iterators and optimistic transactions are
+implemented, with snapshot-isolation tests under concurrency.
 
 - Snapshots pinning a sequence number; compaction respects the oldest one
 - Consistent iterators over a snapshot

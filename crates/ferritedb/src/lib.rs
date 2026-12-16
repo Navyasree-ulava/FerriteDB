@@ -65,7 +65,8 @@
 //! # }
 //! ```
 //!
-//! Status: Phase 4 in progress. See `docs/ROADMAP.md`.
+//! Status: Phases 0 to 4 are done (snapshots and optimistic transactions
+//! included). See `docs/ROADMAP.md`.
 
 pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};
