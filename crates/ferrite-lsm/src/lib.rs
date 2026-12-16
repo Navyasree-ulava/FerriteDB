@@ -47,6 +47,8 @@ mod db_tests;
 #[cfg(test)]
 mod group_commit_tests;
 #[cfg(test)]
+mod si_tests;
+#[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
 mod txn_tests;

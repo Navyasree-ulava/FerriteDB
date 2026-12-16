@@ -225,6 +225,10 @@ pub(crate) struct DbInner {
     /// Test hook: the reads of a conflict check fail.
     #[cfg(test)]
     pub(crate) fail_conflict_reads: AtomicBool,
+    /// Test hook: when `Some`, every committed write group appends one
+    /// [`CommitRecord`] per member. A leaf lock, taken under `log`.
+    #[cfg(test)]
+    pub(crate) commit_log: Mutex<Option<Vec<CommitRecord>>>,
 }
 
 impl Db {
@@ -381,6 +385,8 @@ impl Db {
             skip_same_group_check: AtomicBool::new(false),
             #[cfg(test)]
             fail_conflict_reads: AtomicBool::new(false),
+            #[cfg(test)]
+            commit_log: Mutex::new(None),
         });
         inner.delete_obsolete_files()?;
 
@@ -856,9 +862,13 @@ impl DbInner {
                 batch.append(follower);
             }
         }
+        #[cfg(test)]
+        let records = self.commit_records(members, accepted, leader_len, log.last_seq.get());
         if batch.is_empty() {
             // Everyone was rejected, or only empty batches were accepted:
             // no WAL record, no sequence number.
+            #[cfg(test)]
+            self.log_commits(records);
             return Ok(None);
         }
         // The join rule keeps followers no stronger than the leader, but be
@@ -956,7 +966,53 @@ impl DbInner {
         // After every member's memtable insert (the latch is at zero), so a
         // reader that sees `last` sees the whole group.
         self.read.publish_seq(last.get());
+        #[cfg(test)]
+        self.log_commits(records);
         Ok(None)
+    }
+
+    /// Test hook: the [`CommitRecord`]s of a group about to be numbered from
+    /// `last + 1`, or `None` if `commit_log` is off. Called after the merge,
+    /// while every accepted follower still holds its batch.
+    #[cfg(test)]
+    fn commit_records(
+        &self,
+        members: &[Arc<Writer>],
+        accepted: impl Fn(usize) -> bool,
+        leader_len: usize,
+        last: u64,
+    ) -> Option<Vec<CommitRecord>> {
+        self.commit_log.lock().unwrap().as_ref()?;
+        let mut point = last;
+        let records = members
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let accepted = accepted(i);
+                let len = match (accepted, i) {
+                    (false, _) => 0,
+                    (true, 0) => leader_len,
+                    (true, _) => m.batch_lock().as_ref().map_or(0, WriteBatch::len),
+                } as u64;
+                let record = CommitRecord {
+                    tag: m.tag,
+                    accepted,
+                    point,
+                    len,
+                };
+                point += len;
+                record
+            })
+            .collect();
+        Some(records)
+    }
+
+    /// Test hook: appends a committed group's records to `commit_log`.
+    #[cfg(test)]
+    fn log_commits(&self, records: Option<Vec<CommitRecord>>) {
+        if let (Some(records), Some(log)) = (records, self.commit_log.lock().unwrap().as_mut()) {
+            log.extend(records);
+        }
     }
 
     /// Runs the conflict checks of a group's members, in queue order, and
@@ -1568,6 +1624,32 @@ impl Drop for CountDown<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the tag of the writes this thread queues from now on; see
+    /// [`CommitRecord`].
+    pub(crate) static COMMIT_TAG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: what became of one member of a committed write group, recorded
+/// in `DbInner::commit_log`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommitRecord {
+    /// [`COMMIT_TAG`] of the thread that queued the write.
+    pub(crate) tag: u64,
+    /// `false` if the conflict check rejected it.
+    pub(crate) accepted: bool,
+    /// Sequence number of the newest write ordered before this one: the
+    /// last published number plus the entries of the members accepted
+    /// before it in the group. An accepted write's entries are numbered
+    /// from `point + 1`; a checked write was validated against exactly the
+    /// writes numbered up to `point`.
+    pub(crate) point: u64,
+    /// Entries it wrote (0 if rejected).
+    pub(crate) len: u64,
+}
+
 /// What a transactional write must check before it may commit.
 #[derive(Debug)]
 struct ConflictCheck {
@@ -1590,6 +1672,9 @@ struct Writer {
     durability: Durability,
     slot: Mutex<Slot>,
     wake: Condvar,
+    /// Test hook: [`COMMIT_TAG`] when the writer was created.
+    #[cfg(test)]
+    tag: u64,
 }
 
 impl Writer {
@@ -1602,6 +1687,8 @@ impl Writer {
             durability,
             slot: Mutex::new(Slot::Waiting),
             wake: Condvar::new(),
+            #[cfg(test)]
+            tag: COMMIT_TAG.get(),
         }
     }
 

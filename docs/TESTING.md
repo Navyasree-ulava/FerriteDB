@@ -178,6 +178,88 @@ Thread interleavings are not reproducible from the seed alone (the seed fixes
 each thread's operations, not the scheduler), so a failure may need several
 runs with the same seed to reappear.
 
+## Snapshot isolation under concurrency
+
+`crates/ferrite-lsm/src/si_tests.rs` is a white-box checker. Four threads
+(on `MemFs`, with the tiny buffers above, concurrent memtable inserts on and
+off) run random transactions: 1-4 point reads, a third of them with
+`get_for_update`, 1-3 puts or deletes of unique values (none one time in
+16, so read-only validation runs too), a scan one time in 5, in random
+order. These are mixed with plain write batches and snapshot reads, at all
+three durabilities; half the key picks go to four hot keys so that
+conflicts are frequent. Each thread tags its writes through the test-only
+thread-local `COMMIT_TAG`, and the write queue appends a `CommitRecord` per
+group member to the test-only `commit_log`: accepted or rejected, how many
+entries it wrote, and its *point*, the sequence number of the newest write
+ordered before it (the last published number plus the entries of the
+members accepted before it in its group). An accepted write is numbered
+from `point + 1`; a checked write was validated against exactly the writes
+up to `point`. From the records and the batches the threads logged, the
+checker rebuilds every committed write with its sequence number and checks:
+
+* the numbers are exactly `1..=n`, and every outcome a caller got matches
+  its record (no record for a write that was never queued);
+* (a) every read returns the transaction's own buffered write if it has
+  one, otherwise the newest committed write at or below its snapshot;
+* (b) first committer wins: no committed transaction checks (writes, or
+  read for update) a key written in `(snapshot, point]`;
+* (c) no false conflicts: every rejected transaction checks such a key.
+  Deletes count as writes (a tombstone conflicts even for a key that was
+  absent), and so do earlier accepted members of the same group, whose
+  entries lie between the last published number and the point; rejected
+  members do not;
+* (d) every scan (snapshot or transaction) equals the model at its snapshot
+  with the transaction's own writes in the range applied on top; a final
+  scan checks the end state.
+
+The workload also has to commit, conflict and compact, or the test fails.
+Negative controls: hand-made histories break each rule (stale read, a read
+that ignores its own write, a read from after the snapshot, a lost update, a
+missed same-group tombstone, conflicts with nothing newer, with an unchecked
+key and with a later write, scans showing a deleted key or missing an own
+write, missing records and sequence gaps) and must be reported. With the
+`skip_same_group_check` hook, a gated group of two transactions writing one
+key must produce exactly one (b) violation, and the random workload must
+produce one within five short runs (in practice every run reports several).
+Checked by hand to fail when `Snapshot::get` or `Snapshot::scan` reads at
+the current number ((a), (d)) and when the conflict check uses `>=` instead
+of `>` ((c)).
+
+`crates/ferritedb/tests/transactions.rs` tests the same through the public
+API, on `MemFs` and on `StdFs` in a temporary directory, with
+`small_options(1024)`:
+
+* bank: 16 accounts of 1,000; threads transfer random amounts between two
+  accounts (reading them with `get` or `get_for_update`, committing with
+  `Sync` or `Buffered`), retrying on conflict; two readers sum every account
+  from one snapshot by point reads and by a scan, through a `Snapshot` or a
+  read-only `Transaction`. Every sum is 16,000, and so is the total after
+  the workload and after reopening;
+* counter: threads increment one key in transactions, without retrying, next
+  to unrelated writes; the final value, before and after reopening, is the
+  number of successful commits, and some commits must have conflicted;
+* crash: during the bank workload on `MemFs`, the power is cut after about
+  half the transfers (every later mutation fails), the database is dropped,
+  `MemFs::crash` runs (`DropUnsynced`, then three `TornTail` seeds), and
+  after reopening the total is intact. `Durability::None` is left out on
+  purpose: a transfer that read an unlogged transfer can survive it, which
+  is documented behaviour (see `Transaction`).
+
+Checked by hand to fail (all five tests) when the conflict check never
+reports a newer version, and (the crash test) when transfers use
+`Durability::None`.
+
+Both files use the stress variables above: `FERRITE_STRESS_OPS` is
+operations per thread in `si_tests` (default 2,000) and transactions per
+thread in `transactions.rs` (default 500; 200 for the crash test, which
+runs four crashes). The defaults take a few seconds each in a debug build.
+
+```sh
+FERRITE_STRESS_OPS=20000 FERRITE_STRESS_THREADS=8 \
+  cargo test --release -p ferrite-lsm --lib si_tests
+FERRITE_STRESS_OPS=5000 cargo test --release -p ferritedb --test transactions
+```
+
 ## Process-kill crash loop
 
 `crates/ferritedb/tests/kill.rs` re-runs its own test binary as a child
