@@ -2,8 +2,21 @@
 //!
 //! # Concurrency model
 //!
-//! * Writes (and flushes and compactions, which run inline when the memtable
-//!   fills) are serialized by the `write` mutex.
+//! * Writes use group commit. Each writer (and each `Db::flush`) joins the
+//!   `queue`; the writer at the front is the leader. The leader takes the
+//!   writers queued behind it (up to 1 MiB, less for a small leader batch;
+//!   a writer asking for stronger durability than the leader, or a flush,
+//!   ends the group), and under the `state` lock writes them as one merged
+//!   batch: one WAL record, one sync or flush, one memtable insert. It then
+//!   pops the group, hands every member the result and wakes the next
+//!   leader. A drop guard does that last step on every path, including a
+//!   panic, so leadership is never lost. A WAL error fails the whole group
+//!   and sets `bg_error`, after which every write fails.
+//! * Flushes and compactions run inline in the leader when the memtable
+//!   fills, under the `state` lock.
+//! * Lock order: `queue` is a leaf, never held while taking another lock
+//!   (other than a queued writer's own slot) or doing I/O, and never taken
+//!   while holding `state`. Leaders take them one after the other.
 //! * Reads never take a lock. They load the current [`SuperVersion`]
 //!   (memtable, immutable memtables, version) from an atomically swapped
 //!   pointer, then the visible sequence number. The order, and the invariant writers keep
@@ -12,8 +25,9 @@
 //!   number with `Release`; flush and compaction install a new SuperVersion
 //!   only after the data in it is visible.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use ferrite_cache::{Cache, Policy};
 use ferrite_core::fs::{FileLock, FileSystem, StdFs};
@@ -51,7 +65,11 @@ pub struct Db {
     fs: Arc<dyn FileSystem>,
     dir: PathBuf,
     opts: Options,
-    write: Mutex<WriteState>,
+    /// Writers waiting to commit; the front one is the leader. A leaf lock:
+    /// never held while taking another lock or doing I/O.
+    queue: Mutex<VecDeque<Arc<Writer>>>,
+    /// The WAL and everything else only the current leader changes.
+    state: Mutex<WriteState>,
     read: Published<SuperVersion>,
     pub(crate) tables: Arc<TableCache>,
     counters: Counters,
@@ -171,7 +189,8 @@ impl Db {
         };
         let db = Db {
             read: Published::new(Arc::new(sv), last_seq.get()),
-            write: Mutex::new(WriteState {
+            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(WriteState {
                 mem: active,
                 wal,
                 versions,
@@ -190,8 +209,18 @@ impl Db {
         Ok(db)
     }
 
-    fn lock_write(&self) -> MutexGuard<'_, WriteState> {
-        self.write.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_state(&self) -> MutexGuard<'_, WriteState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_queue(&self) -> MutexGuard<'_, VecDeque<Arc<Writer>>> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writers in the queue, including the current leader (tests only).
+    #[cfg(test)]
+    pub(crate) fn queue_len(&self) -> usize {
+        self.lock_queue().len()
     }
 
     /// The current SuperVersion and the sequence number to read it at, for
@@ -246,17 +275,100 @@ impl Db {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut w = self.lock_write();
+        self.join_queue(Writer::new(Some(batch.clone()), durability))
+    }
+
+    /// Writes the memtable to an L0 table, making all previous writes durable
+    /// regardless of the durability they were written with.
+    pub fn flush(&self) -> Result<()> {
+        // Through the queue, so it runs between write groups, never inside one.
+        self.join_queue(Writer::new(None, Durability::None))
+    }
+
+    /// Queues `writer` and returns once its group has been committed, leading
+    /// that group itself if it reaches the front of the queue first.
+    fn join_queue(&self, writer: Writer) -> Result<()> {
+        let writer = Arc::new(writer);
+        let is_leader = {
+            let mut q = self.lock_queue();
+            q.push_back(Arc::clone(&writer));
+            q.len() == 1
+        };
+        if !is_leader && let Some(result) = writer.wait() {
+            return result; // a leader committed our batch
+        }
+        // From here on, `group` hands leadership on however we leave,
+        // including by panic.
+        let mut group = Group {
+            db: self,
+            members: vec![writer],
+            result: None,
+        };
+        self.gather(&mut group.members);
+        let result = self.commit_group(&group.members);
+        group.result = Some(result.clone());
+        result
+    }
+
+    /// Adds the writers queued behind the leader that may share its commit.
+    fn gather(&self, members: &mut Vec<Arc<Writer>>) {
+        let leader = Arc::clone(&members[0]);
+        if leader.is_flush {
+            return; // a flush runs alone
+        }
+        // Do not slow a small write down much by making it wait for big ones.
+        let max = if leader.size <= SMALL_GROUP_SLACK {
+            leader.size + SMALL_GROUP_SLACK
+        } else {
+            MAX_GROUP_BYTES
+        };
+        let mut size = leader.size;
+        let q = self.lock_queue();
+        debug_assert!(q.front().is_some_and(|f| Arc::ptr_eq(f, &leader)));
+        for w in q.iter().skip(1) {
+            // A follower that needs a stronger guarantee than the leader
+            // asked for, or a flush, starts the next group instead.
+            if w.is_flush || strength(w.durability) > strength(leader.durability) {
+                break;
+            }
+            size += w.size;
+            if size > max {
+                break;
+            }
+            members.push(Arc::clone(w));
+        }
+    }
+
+    /// Commits a group: one WAL record and at most one sync for all of it,
+    /// then the memtable. The result applies to every member.
+    fn commit_group(&self, members: &[Arc<Writer>]) -> Result<()> {
+        let mut w = self.lock_state();
         if let Some(e) = &w.bg_error {
             return Err(e.clone());
         }
+        let Some(mut batch) = members[0].batch_lock().take() else {
+            return self.flush_locked(&mut w);
+        };
+        for m in &members[1..] {
+            batch.append(&m.batch_lock().take().expect("followers are writes"));
+        }
+        // The join rule keeps followers no stronger than the leader, but be
+        // explicit: the group gets the strongest durability any member asked for.
+        let durability = members
+            .iter()
+            .map(|m| m.durability)
+            .max_by_key(|d| strength(*d))
+            .expect("group is not empty");
+
         let first = w
             .last_seq
             .next()
             .ok_or_else(|| Error::invalid_argument("sequence numbers exhausted"))?;
-        let last = SeqNo::new(first.get() + batch.len() as u64 - 1)
+        let last = first
+            .get()
+            .checked_add(batch.len() as u64 - 1)
+            .and_then(SeqNo::new)
             .ok_or_else(|| Error::invalid_argument("sequence numbers exhausted"))?;
-        let mut batch = batch.clone();
         batch.set_sequence(first);
 
         if durability != Durability::None {
@@ -292,16 +404,6 @@ impl Db {
             self.flush_locked(&mut w)?;
         }
         Ok(())
-    }
-
-    /// Writes the memtable to an L0 table, making all previous writes durable
-    /// regardless of the durability they were written with.
-    pub fn flush(&self) -> Result<()> {
-        let mut w = self.lock_write();
-        if let Some(e) = &w.bg_error {
-            return Err(e.clone());
-        }
-        self.flush_locked(&mut w)
     }
 
     fn flush_locked(&self, w: &mut WriteState) -> Result<()> {
@@ -399,7 +501,7 @@ impl Db {
     }
 
     fn delete_obsolete_files(&self) -> Result<()> {
-        let w = self.lock_write();
+        let w = self.lock_state();
         self.remove_obsolete(&w.versions)
     }
 
@@ -494,6 +596,122 @@ impl Db {
     /// Number of live table files (diagnostics and tests).
     pub fn num_table_files(&self) -> usize {
         self.super_version().0.version.num_files()
+    }
+}
+
+/// Most bytes of batches committed as one group (LevelDB's limit).
+const MAX_GROUP_BYTES: usize = 1 << 20;
+/// A group led by a batch this small grows by at most this much.
+const SMALL_GROUP_SLACK: usize = 128 << 10;
+
+/// Orders durabilities by the guarantee they give, for the join rule.
+fn strength(d: Durability) -> u8 {
+    match d {
+        Durability::None => 0,
+        Durability::Buffered => 1,
+        Durability::Sync => 2,
+    }
+}
+
+/// Where a queued writer stands.
+#[derive(Debug)]
+enum Slot {
+    Waiting,
+    /// At the front of the queue: commit a group.
+    Leader,
+    /// Committed (or failed) by a leader as part of its group.
+    Done(Result<()>),
+}
+
+/// A request in the write queue: a batch, or a flush.
+#[derive(Debug)]
+struct Writer {
+    /// The batch to write, taken by the leader that commits it. `None` from
+    /// the start for a flush.
+    batch: Mutex<Option<WriteBatch>>,
+    is_flush: bool,
+    size: usize,
+    durability: Durability,
+    slot: Mutex<Slot>,
+    wake: Condvar,
+}
+
+impl Writer {
+    fn new(batch: Option<WriteBatch>, durability: Durability) -> Writer {
+        Writer {
+            is_flush: batch.is_none(),
+            size: batch.as_ref().map_or(0, WriteBatch::approximate_bytes),
+            batch: Mutex::new(batch),
+            durability,
+            slot: Mutex::new(Slot::Waiting),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn batch_lock(&self) -> MutexGuard<'_, Option<WriteBatch>> {
+        self.batch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn slot_lock(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Blocks until a leader has committed this writer (`Some(result)`) or
+    /// it has become the leader (`None`).
+    fn wait(&self) -> Option<Result<()>> {
+        let mut slot = self.slot_lock();
+        loop {
+            match std::mem::replace(&mut *slot, Slot::Waiting) {
+                Slot::Waiting => slot = self.wake.wait(slot).unwrap_or_else(|e| e.into_inner()),
+                Slot::Leader => return None,
+                Slot::Done(result) => return Some(result),
+            }
+        }
+    }
+
+    fn set(&self, state: Slot) {
+        *self.slot_lock() = state;
+        self.wake.notify_one();
+    }
+}
+
+/// A leader's group: the first `members.len()` writers in the queue, the
+/// leader first. Dropping it, on success, error or panic alike, removes the
+/// group from the queue, gives every follower the result and makes the next
+/// writer the leader, so leadership is never lost.
+struct Group<'a> {
+    db: &'a Db,
+    members: Vec<Arc<Writer>>,
+    /// `None` until the commit returns; still `None` here means it panicked.
+    result: Option<Result<()>>,
+}
+
+impl Drop for Group<'_> {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| {
+            // The panic may have left part of the group in the WAL or the
+            // memtable, so refuse further writes as after a WAL error. The
+            // state lock was released while unwinding out of the commit.
+            let e = Error::from(std::io::Error::other("a write group leader panicked"));
+            let mut w = self.db.lock_state();
+            Err(w.bg_error.get_or_insert(e).clone())
+        });
+        let next = {
+            let mut q = self.db.lock_queue();
+            for m in &self.members {
+                let front = q.pop_front();
+                debug_assert!(front.is_some_and(|f| Arc::ptr_eq(&f, m)));
+            }
+            q.front().cloned()
+        };
+        // Only this leader can reach these writers: followers wait for
+        // `Done` and the new front for `Leader`, and nobody else pops.
+        for m in &self.members[1..] {
+            m.set(Slot::Done(result.clone()));
+        }
+        if let Some(next) = next {
+            next.set(Slot::Leader);
+        }
     }
 }
 

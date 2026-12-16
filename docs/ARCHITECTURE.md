@@ -59,11 +59,18 @@ was written after the snapshot.
 ## Write path
 
 1. The caller's batch joins the **write queue**. The writer at the head
-   becomes the leader and gathers the batches queued behind it (group commit).
-2. The leader appends the group to the **WAL** as one record and, under
-   `Durability::Sync`, issues one `fsync` for the whole group.
-3. Batches are inserted into the active **memtable**.
-4. The visible sequence number advances and the writers are released.
+   becomes the leader and gathers the batches queued behind it (group
+   commit): up to 1 MiB, or only 128 KiB more than its own batch if that is
+   small. As in LevelDB, a writer asking for stronger durability than the
+   leader ends the group (it leads the next one); weaker writers join, so a
+   `Durability::None` write in a logged group is logged too.
+2. The leader merges the group into one batch with contiguous sequence
+   numbers and appends it to the **WAL** as one ordinary record (the format
+   is unchanged), then issues one `fsync` (`Sync`) or flush (`Buffered`).
+3. The leader inserts the merged batch into the active **memtable**.
+4. The visible sequence number advances, the leader hands every member the
+   result and wakes the writer now at the head. A WAL error fails the whole
+   group and stops all later writes.
 
 When the memtable exceeds `write_buffer_size` it becomes immutable, a new
 memtable and WAL segment are started, and a background thread flushes it to
@@ -161,6 +168,7 @@ loss under exactly those rules, which is how recovery is tested.
 |---|---|---|
 | memtable skiplist | lock-free (`Acquire` loads) | CAS-linked inserts |
 | SuperVersion | atomic load (`arc-swap`), no lock | swapped by flush/compaction |
+| write queue | n/a | short leaf mutex, never held during I/O |
 | WAL | n/a | one leader per write group |
 | block cache | sharded locks | sharded locks |
 | flush / compaction | n/a | background threads |
@@ -178,6 +186,18 @@ compaction keeps only the newest version of each key. Point reads use an
 owned `Arc`. Why guards are safe with `Weak`-based obsolete-file tracking,
 and the loom models of the protocol (including a negative control with the
 order reversed), are in `ferrite-lsm/src/super_version.rs`.
+
+Writers meet in the **write queue** (a `Mutex<VecDeque>` of waiters, each
+with its own condition variable). Only the leader, the writer at the head,
+takes the WAL/state lock, and it never holds the queue lock at the same
+time: it gathers its group under the queue lock, commits under the state
+lock, then pops the group under the queue lock again. Only a leader pops,
+and it marks the new head as leader in the same step, so there is always
+exactly one. A drop guard performs the pop-and-hand-off on every exit,
+including a panic (which also sets the background error, since part of the
+group may be in the WAL). `Db::flush` is a queue entry too, so it runs
+between groups. Until background threads arrive, flush and compaction run
+inline in the leader that filled the memtable.
 
 ## Extensibility toward SQL
 

@@ -22,10 +22,12 @@
 //! Fixed blocks make recovery robust: a torn or corrupt fragment only loses
 //! the rest of its block, and the reader resynchronizes at the next one.
 //!
-//! # Group commit (planned for Phase 3)
+//! # Group commit
 //!
-//! Concurrent writers queue up; one leader appends all their batches and
-//! issues a single `fsync`, amortizing the sync cost across the group.
+//! Concurrent writers queue up in `ferrite-lsm`; one leader merges their
+//! batches into a single record and issues a single `fsync`, amortizing the
+//! sync cost across the group. The log itself sees one ordinary record per
+//! group, so its format does not depend on grouping.
 
 mod reader;
 mod writer;

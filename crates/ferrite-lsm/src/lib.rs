@@ -31,6 +31,8 @@ pub mod version_set;
 
 #[cfg(test)]
 mod db_tests;
+#[cfg(test)]
+mod group_commit_tests;
 
 pub use batch::{BatchEntry, WriteBatch};
 pub use db::Db;

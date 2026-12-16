@@ -77,6 +77,16 @@ impl WriteBatch {
         self.rep[8..12].copy_from_slice(&n.to_le_bytes());
     }
 
+    /// Appends `other`'s operations after this batch's, keeping this batch's
+    /// sequence number. The write path merges a commit group this way, so
+    /// the group is one ordinary batch in the WAL.
+    pub fn append(&mut self, other: &WriteBatch) -> &mut Self {
+        let n = u32::try_from(self.len() + other.len()).expect("batch entry count fits in u32");
+        self.rep.extend_from_slice(&other.rep[HEADER..]);
+        self.rep[8..12].copy_from_slice(&n.to_le_bytes());
+        self
+    }
+
     /// Number of queued operations.
     pub fn len(&self) -> usize {
         decode_fixed32(&self.rep[8..]).expect("header present") as usize
@@ -201,6 +211,36 @@ mod tests {
         b.clear();
         assert!(b.is_empty());
         assert_eq!(b.iter().count(), 0);
+    }
+
+    #[test]
+    fn append_concatenates_entries_and_keeps_the_sequence() {
+        let mut a = WriteBatch::new();
+        a.put("k1", "v1");
+        a.set_sequence(SeqNo::new(7).unwrap());
+        let mut b = WriteBatch::new();
+        b.delete("k2").put("k3", "v3");
+        b.set_sequence(SeqNo::new(99).unwrap());
+        a.append(&b).append(&WriteBatch::new());
+
+        assert_eq!(a.len(), 3);
+        assert_eq!(a.sequence().get(), 7);
+        let decoded = WriteBatch::from_encoded(a.encoded().to_vec()).unwrap();
+        let entries: Vec<_> = decoded.iter().collect();
+        assert_eq!(
+            entries,
+            vec![
+                BatchEntry::Put {
+                    key: b"k1",
+                    value: b"v1"
+                },
+                BatchEntry::Delete { key: b"k2" },
+                BatchEntry::Put {
+                    key: b"k3",
+                    value: b"v3"
+                },
+            ]
+        );
     }
 
     #[test]
