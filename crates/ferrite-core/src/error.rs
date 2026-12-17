@@ -32,6 +32,9 @@ pub enum Error {
     /// was written by someone else after its snapshot. Nothing of it was
     /// written; retrying from a new snapshot may succeed.
     Conflict,
+    /// The database uses a format feature this build does not support,
+    /// such as one written by a newer version.
+    Unsupported(String),
 }
 
 impl Error {
@@ -51,6 +54,11 @@ impl Error {
             Error::Io(e) => Some(e.kind()),
             _ => None,
         }
+    }
+
+    /// Builds an [`Error::Unsupported`] from anything printable.
+    pub fn unsupported(msg: impl Into<String>) -> Self {
+        Error::Unsupported(msg.into())
     }
 
     /// Returns `true` if this error indicates on-disk corruption.
@@ -75,6 +83,7 @@ impl fmt::Display for Error {
             Error::Conflict => f.write_str(
                 "transaction conflict: a key it wrote or read for update changed after its snapshot",
             ),
+            Error::Unsupported(msg) => write!(f, "unsupported: {msg}"),
         }
     }
 }
@@ -112,5 +121,9 @@ mod tests {
         assert!(Error::Conflict.is_conflict());
         assert!(!c.is_conflict());
         assert!(Error::Conflict.to_string().contains("conflict"));
+
+        let u = Error::unsupported("feature bits 0x2");
+        assert_eq!(u.to_string(), "unsupported: feature bits 0x2");
+        assert!(!u.is_corruption());
     }
 }

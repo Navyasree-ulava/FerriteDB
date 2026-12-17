@@ -303,6 +303,9 @@ pub(crate) fn finish(number: u64, builder: TableBuilder) -> Result<FileMetaData>
         file_size: props.file_size,
         smallest: InternalKey::from_encoded(props.smallest)?,
         largest: InternalKey::from_encoded(props.largest)?,
+        // Value pointers arrive in step 3 of KV-SEPARATION.md, which must
+        // fill this in, or a compaction would drop its outputs' refs.
+        blob_refs: Vec::new(),
     })
 }
 
@@ -323,6 +326,7 @@ mod tests {
             file_size: size,
             smallest: key(smallest),
             largest: key(largest),
+            blob_refs: Vec::new(),
         })
     }
 
@@ -450,6 +454,7 @@ mod tests {
                 file_size: 1,
                 smallest: InternalKey::new(b"", SeqNo::ZERO, ValueKind::Put),
                 largest: InternalKey::new(&[0xff], SeqNo::ZERO, ValueKind::Put),
+                blob_refs: Vec::new(),
             })]
         };
         let c = Compaction {

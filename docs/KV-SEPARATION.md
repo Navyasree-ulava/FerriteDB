@@ -74,7 +74,7 @@ The new `VersionEdit` tags are:
 | Tag | Field | Encoding |
 |---|---|---|
 | 6 | features | varint bitmask; bit 0 = blob files |
-| 7 | new table with blob refs | as tag 5, then `varint n` and `n` blob file numbers |
+| 7 | new table with blob refs | as tag 5, then `varint n` (n >= 1) and `n` strictly increasing blob file numbers |
 | 8 | new blob file | number, file size, record count, value bytes |
 | 9 | deleted blob file | number |
 | 10 | blob garbage | number, estimated garbage bytes added |
@@ -99,7 +99,10 @@ message says "corruption", which is misleading. That is acceptable, but it is
 documented in the README. Two further safeguards: an old build would also
 reject the unknown kind 2 when parsing a key (`unpack_trailer`), and it ignores
 `.blob` files during cleanup (`FileKind::parse` returns `None`). Commit 2
-re-checks this by opening a blob database with a build of `main`.
+re-checks this with a frozen copy of the pre-blob codec
+(`version_edit::legacy`, test-only): it rejects every record that carries
+tags 6-10, including the snapshot of a reopened blob database, and it reads
+every record of a database without blobs, whose bytes match its encoder.
 
 ## Write path: flush
 
