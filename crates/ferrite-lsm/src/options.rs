@@ -95,6 +95,15 @@ pub struct Options {
     /// way; a group becomes visible to readers only once every member's
     /// insert has finished.
     pub concurrent_memtable_writes: bool,
+    /// Key-value separation: when `Some(n)`, a flush moves every value of at
+    /// least `n` bytes into a blob file and leaves a small pointer in the
+    /// table, so compactions move pointers instead of values. `None` (the
+    /// default) keeps every value in the tables. See `docs/KV-SEPARATION.md`.
+    ///
+    /// Blob files use a newer on-disk format: builds of FerriteDB from before
+    /// blob support refuse to open a database once it holds any. `Some(0)` is
+    /// rejected.
+    pub blob_value_threshold: Option<usize>,
 }
 
 impl Options {
@@ -111,6 +120,11 @@ impl Options {
                 "L0 triggers must satisfy compaction ({compact}) <= slowdown ({slowdown}) \
                  <= stop ({stop}), with stop at least 1"
             )));
+        }
+        if self.blob_value_threshold == Some(0) {
+            return Err(ferrite_core::Error::invalid_argument(
+                "blob_value_threshold must be at least 1 byte",
+            ));
         }
         Ok(())
     }
@@ -137,6 +151,7 @@ impl Default for Options {
             max_open_tables: 500,
             wal_recovery_mode: RecoveryMode::default(),
             concurrent_memtable_writes: true,
+            blob_value_threshold: None,
         }
     }
 }

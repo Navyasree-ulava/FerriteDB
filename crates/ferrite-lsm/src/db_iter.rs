@@ -7,6 +7,7 @@ use ferrite_core::iter::InternalIterator;
 use ferrite_core::key::ParsedInternalKey;
 use ferrite_core::{Error, Result, SeqNo, ValueKind};
 
+use crate::blob_cache::BlobCache;
 use crate::merge::MergingIterator;
 use crate::super_version::SuperVersion;
 
@@ -20,14 +21,17 @@ pub struct DbIterator {
     /// User key whose newest visible version was already handled.
     last_user_key: Option<Vec<u8>>,
     done: bool,
-    /// Keeps the memtables and version of the scan alive.
-    _sv: Arc<SuperVersion>,
+    /// Keeps the memtables and version of the scan alive, and with the
+    /// version the blob files its tables reference.
+    sv: Arc<SuperVersion>,
+    blobs: Arc<BlobCache>,
 }
 
 impl DbIterator {
     pub(crate) fn new(
         mut inner: MergingIterator,
         sv: Arc<SuperVersion>,
+        blobs: Arc<BlobCache>,
         snapshot: SeqNo,
         start: Bound<Vec<u8>>,
         end: Bound<Vec<u8>>,
@@ -49,7 +53,8 @@ impl DbIterator {
             end,
             last_user_key,
             done: false,
-            _sv: sv,
+            sv,
+            blobs,
         }
     }
 
@@ -88,9 +93,23 @@ impl Iterator for DbIterator {
                 continue;
             }
             self.last_user_key = Some(parsed.user_key.to_vec());
+            // A blob value is read only for an entry the scan returns, never
+            // for the older versions and tombstones it skips.
             let item = match parsed.kind {
                 ValueKind::Put => Some((parsed.user_key.to_vec(), self.inner.value().to_vec())),
                 ValueKind::Delete => None,
+                ValueKind::BlobIndex => {
+                    let value =
+                        self.blobs
+                            .read(&self.sv.version, self.inner.value(), parsed.user_key);
+                    match value {
+                        Ok(value) => Some((parsed.user_key.to_vec(), value)),
+                        Err(e) => {
+                            self.done = true;
+                            return Some(Err(e));
+                        }
+                    }
+                }
             };
             self.inner.next();
             if let Some(item) = item {

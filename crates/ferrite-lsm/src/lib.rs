@@ -19,6 +19,7 @@
 //!   transactions ([`Transaction`]) on top of them.
 
 pub mod batch;
+mod blob_cache;
 pub mod blob_file;
 mod compaction;
 mod db;
@@ -39,6 +40,8 @@ pub mod version_set;
 
 #[cfg(test)]
 mod background_tests;
+#[cfg(test)]
+mod blob_tests;
 #[cfg(test)]
 mod concurrent_insert_tests;
 #[cfg(test)]

@@ -138,6 +138,24 @@ impl Version {
     pub fn num_files(&self) -> usize {
         self.files.iter().map(Vec::len).sum()
     }
+
+    /// Blob files that no table references.
+    fn unreferenced_blob_files(&self) -> Vec<u64> {
+        if self.blob_files.is_empty() {
+            return Vec::new();
+        }
+        let referenced: HashSet<u64> = self
+            .files
+            .iter()
+            .flatten()
+            .flat_map(|f| f.blob_refs.iter().copied())
+            .collect();
+        self.blob_files
+            .keys()
+            .copied()
+            .filter(|n| !referenced.contains(n))
+            .collect()
+    }
 }
 
 fn check_known_features(features: u64) -> Result<()> {
@@ -292,7 +310,8 @@ impl VersionSet {
     /// Appends `edit` to the MANIFEST, syncs, then makes it current.
     /// Missing bookkeeping fields are filled in from the in-memory state,
     /// and the first edit that adds a blob file also sets the blob feature
-    /// bit, so both become durable in the same record.
+    /// bit, so both become durable in the same record. Blob files that the
+    /// edit leaves unreferenced are added to its deleted blob files.
     pub fn log_and_apply(&mut self, mut edit: VersionEdit) -> Result<()> {
         if let Some(n) = edit.log_number {
             debug_assert!(n >= self.log_number, "log number must not go backwards");
@@ -306,7 +325,14 @@ impl VersionSet {
             }
         }
         let features = edit.features.unwrap_or(self.features);
-        let next = self.current.apply(&edit)?;
+        let mut next = self.current.apply(&edit)?;
+        // A blob file whose last reference this edit removes is deleted by
+        // the same edit, so the MANIFEST never keeps a file nothing can read.
+        let unreferenced = next.unreferenced_blob_files();
+        if !unreferenced.is_empty() {
+            edit.deleted_blob_files.extend(unreferenced);
+            next = self.current.apply(&edit)?;
+        }
         check_features_cover(&next, features)?;
         self.manifest.add_record(&edit.encode())?;
         self.manifest.sync()?;
@@ -735,18 +761,26 @@ mod tests {
         drop(held);
         assert!(!vs.live_files().contains(&b1));
 
-        // Or in separate edits, table first.
+        // Removing the last reference deletes the blob file in the same
+        // edit, durably: it is gone after recovery too.
         vs.log_and_apply(VersionEdit {
             deleted_files: vec![(0, t2)],
             ..VersionEdit::default()
         })
         .unwrap();
-        vs.log_and_apply(VersionEdit {
-            deleted_blob_files: vec![b2],
-            ..VersionEdit::default()
-        })
-        .unwrap();
         assert!(vs.current().blob_files.is_empty());
+        assert!(!vs.live_files().contains(&b2));
+        drop(vs);
+        let mut vs = VersionSet::recover(fs.clone(), &dir).unwrap();
+        assert!(vs.current().blob_files.is_empty());
+        // Deleting it again is refused.
+        let err = vs
+            .log_and_apply(VersionEdit {
+                deleted_blob_files: vec![b2],
+                ..VersionEdit::default()
+            })
+            .unwrap_err();
+        assert!(err.is_corruption(), "{err}");
 
         // Turning the feature off again (step 5) needs no blob files left;
         // the MANIFEST written at the next open is readable by old builds.

@@ -1,7 +1,7 @@
 //! Blob files: values stored outside the LSM tree, and the pointers to them.
 //!
-//! See `docs/KV-SEPARATION.md` for the design. Nothing in the engine uses
-//! this module yet.
+//! See `docs/KV-SEPARATION.md` for the design. Flushes write blob files;
+//! reads go through `crate::blob_cache`.
 //!
 //! # Layout (format version 1, integers little-endian)
 //!

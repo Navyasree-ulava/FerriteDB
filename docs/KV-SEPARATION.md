@@ -250,6 +250,14 @@ the engine does not have yet. Reads stay correct in every case.
    cleanup), new `blob_cache.rs`, `db_iter.rs`/`scan.rs`, `compaction.rs`
    (pass pointers through and compute refs; this must land here, or a
    compaction would drop refs), `stats.rs`; model and crash tests. **Opus.**
+   As built: a flush reserves the blob number whenever the option is on
+   (no pre-scan of the memtable; an unused number is harmless).
+   `log_and_apply` itself adds tag 9 for every blob file an edit leaves
+   unreferenced, and cleanup deletes `.blob` files that are not live and
+   evicts them from `BlobCache`, so fully dead blob files are already
+   reclaimed here; step 4 adds the partial-garbage side. Only
+   `blob_value_threshold` exists so far; the two GC ratios come with
+   step 4. `Stats::blob_reads` counts point lookups, not scans.
 4. **Garbage collection**: `compaction.rs` (age cutoff, relocation outputs,
    garbage estimates, forced pick), `db.rs` (`delete_files` keeps going,
    evicts from `BlobCache`), `version_set.rs`, `stats.rs`; GC crash and

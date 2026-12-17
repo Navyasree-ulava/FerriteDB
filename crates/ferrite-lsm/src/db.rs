@@ -115,6 +115,8 @@ use ferrite_sstable::{TableBuilder, TableOptions};
 use ferrite_wal::{LogReader, LogWriter};
 
 use crate::batch::{BatchEntry, WriteBatch};
+use crate::blob_cache::BlobCache;
+use crate::blob_file::BlobFileBuilder;
 use crate::compaction::{self, CompactPointers, Compaction, Outputs};
 use crate::filename::{FileKind, LOCK};
 use crate::latch::Latch;
@@ -123,7 +125,7 @@ use crate::snapshot::{Snapshot, SnapshotList};
 use crate::stats::{Counters, Stats, add};
 use crate::super_version::{Guard, Published, SuperVersion};
 use crate::table_cache::TableCache;
-use crate::version_edit::{FileMetaData, VersionEdit};
+use crate::version_edit::{BlobFileMetaData, FileMetaData, VersionEdit};
 use crate::version_set::VersionSet;
 
 /// A frozen memtable waiting to be flushed.
@@ -210,7 +212,9 @@ pub(crate) struct DbInner {
     /// Live snapshots; a leaf lock, taken under `state` by compaction.
     pub(crate) snapshots: SnapshotList,
     pub(crate) tables: Arc<TableCache>,
-    counters: Counters,
+    /// Open blob files; shared with iterators.
+    pub(crate) blobs: Arc<BlobCache>,
+    pub(crate) counters: Counters,
     /// Test hook: compaction discards versions as if no snapshot existed.
     #[cfg(test)]
     pub(crate) compaction_ignores_snapshots: AtomicBool,
@@ -326,16 +330,26 @@ impl Db {
             opts.max_open_tables,
             blocks,
         ));
+        let blobs = Arc::new(BlobCache::new(
+            Arc::clone(&fs),
+            dir.clone(),
+            opts.max_open_tables,
+        ));
         let mut edit = VersionEdit {
             last_sequence: Some(last_seq),
             ..VersionEdit::default()
         };
         let counters = Counters::default();
         if !mem.is_empty() {
+            // No cleanup runs before this edit is applied, so the numbers
+            // need no protection in `pending_outputs`.
             let number = versions.new_file_number();
-            let meta = write_level0_table(fs.as_ref(), &dir, &opts, &mem, number)?;
-            add(&counters.levels[0].bytes_written, meta.file_size);
-            edit.new_files.push((0, meta));
+            let blob_number = opts
+                .blob_value_threshold
+                .map(|_| versions.new_file_number());
+            let flushed = write_level0_table(fs.as_ref(), &dir, &opts, &mem, number, blob_number)?;
+            flushed.add_to(&counters);
+            flushed.add_to_edit(&mut edit);
         }
         let wal_number = versions.new_file_number();
         let wal = LogWriter::new(fs.create(&dir.join(FileKind::Wal(wal_number).file_name()))?);
@@ -379,6 +393,7 @@ impl Db {
             dir,
             opts,
             tables,
+            blobs,
             counters,
             #[cfg(test)]
             panic_in_follower_insert: Default::default(),
@@ -664,6 +679,13 @@ impl DbInner {
     #[cfg(test)]
     pub(crate) fn remove_obsolete_files(&self) -> Result<()> {
         self.delete_obsolete_files()
+    }
+
+    /// The current version and the MANIFEST's feature bits (tests only).
+    #[cfg(test)]
+    pub(crate) fn current_version(&self) -> (Arc<crate::version_set::Version>, u64) {
+        let st = self.lock_state();
+        (st.versions.current(), st.versions.features())
     }
 
     /// The current SuperVersion and the sequence number to read it at, for
@@ -1300,34 +1322,54 @@ impl DbInner {
         let imm = st.imms.front().cloned().expect("an immutable memtable");
         let number = st.versions.new_file_number();
         st.pending_outputs.insert(number);
+        // Reserved whenever separation is on; it stays unused (and the file
+        // is never created) if no value is large enough.
+        let blob_number = self.opts.blob_value_threshold.map(|_| {
+            let b = st.versions.new_file_number();
+            st.pending_outputs.insert(b);
+            b
+        });
         st.flushing = true;
         drop(st);
 
-        // The table and its directory entry are durable before the MANIFEST
-        // names it.
+        // The files and their directory entries are durable before the
+        // MANIFEST names them.
         let written = if imm.mem.is_empty() {
             Ok(None)
         } else {
-            write_level0_table(self.fs.as_ref(), &self.dir, &self.opts, &imm.mem, number)
-                .and_then(|meta| self.fs.sync_dir(&self.dir).map(|()| Some(meta)))
+            write_level0_table(
+                self.fs.as_ref(),
+                &self.dir,
+                &self.opts,
+                &imm.mem,
+                number,
+                blob_number,
+            )
+            .and_then(|flushed| self.fs.sync_dir(&self.dir).map(|()| Some(flushed)))
         };
 
         let mut st = self.lock_state();
-        let result = written.and_then(|meta| {
-            let size = meta.as_ref().map_or(0, |m| m.file_size);
-            let edit = VersionEdit {
+        let result = written.and_then(|flushed| {
+            let mut edit = VersionEdit {
                 // WALs before the next memtable's hold nothing unflushed.
                 log_number: Some(imm.next_log),
                 // Every entry of `imm` is at or below the visible number.
                 last_sequence: SeqNo::new(self.read.visible_seq()),
-                new_files: meta.into_iter().map(|m| (0, m)).collect(),
                 ..VersionEdit::default()
             };
+            if let Some(flushed) = &flushed {
+                flushed.add_to_edit(&mut edit);
+            }
             st.versions.log_and_apply(edit)?;
-            add(&self.counters.levels[0].bytes_written, size);
+            if let Some(flushed) = &flushed {
+                flushed.add_to(&self.counters);
+            }
             Ok(())
         });
         st.pending_outputs.remove(&number);
+        if let Some(b) = blob_number {
+            st.pending_outputs.remove(&b);
+        }
         match result {
             Ok(()) => {
                 let flushed = st.imms.pop_front();
@@ -1461,10 +1503,10 @@ impl DbInner {
             .into_iter()
             .filter(|name| match FileKind::parse(name) {
                 Some(FileKind::Wal(n)) => n < log_number,
-                Some(FileKind::Table(n)) | Some(FileKind::Manifest(n)) => !live.contains(&n),
+                Some(FileKind::Table(n) | FileKind::Blob(n) | FileKind::Manifest(n)) => {
+                    !live.contains(&n)
+                }
                 Some(FileKind::Temp(_)) => true,
-                // Kept until blob liveness is tracked (KV-SEPARATION.md, step 3).
-                Some(FileKind::Blob(_)) => false,
                 Some(FileKind::Current | FileKind::Lock) | None => false,
             })
             .collect())
@@ -1473,8 +1515,10 @@ impl DbInner {
     /// Deletes `names`; another cleanup may have deleted some already.
     fn delete_files(&self, names: Vec<String>) -> Result<()> {
         for name in names {
-            if let Some(FileKind::Table(n)) = FileKind::parse(&name) {
-                self.tables.evict(n);
+            match FileKind::parse(&name) {
+                Some(FileKind::Table(n)) => self.tables.evict(n),
+                Some(FileKind::Blob(n)) => self.blobs.evict(n),
+                _ => {}
             }
             match self.fs.remove_file(&self.dir.join(&name)) {
                 Err(e) if e.io_kind() != Some(std::io::ErrorKind::NotFound) => return Err(e),
@@ -1553,6 +1597,13 @@ impl DbInner {
                     return Ok(match parsed.kind {
                         ValueKind::Put => Some(v),
                         ValueKind::Delete => None,
+                        // `sv` holds `version`, which keeps the blob file
+                        // live: see "Guards and file deletion" in
+                        // `super_version`.
+                        ValueKind::BlobIndex => {
+                            add(&self.counters.blob_reads, 1);
+                            Some(self.blobs.read(version, &v, key)?)
+                        }
                     });
                 }
             }
@@ -1892,8 +1943,44 @@ fn apply_entries<'a>(
     Ok(last)
 }
 
-/// Writes `mem` to table `number` and returns its metadata. The table file
-/// is synced; its directory entry is not.
+/// The files one flush wrote.
+#[derive(Debug)]
+struct Flushed {
+    table: FileMetaData,
+    /// The blob file that the table's value pointers reference, if any
+    /// value was large enough to be separated.
+    blob: Option<BlobFileMetaData>,
+}
+
+impl Flushed {
+    /// Bytes written by the flush.
+    fn add_to(&self, counters: &Counters) {
+        add(&counters.levels[0].bytes_written, self.table.file_size);
+        if let Some(b) = &self.blob {
+            add(&counters.blob_bytes_written, b.file_size);
+        }
+    }
+
+    /// Adds both files to `edit`; one record makes them live together.
+    fn add_to_edit(&self, edit: &mut VersionEdit) {
+        edit.new_blob_files.extend(self.blob);
+        edit.new_files.push((0, self.table.clone()));
+    }
+}
+
+/// Whether a flush moves `value` into a blob file. Values whose length does
+/// not fit the blob format's `u32` stay inline.
+fn separates(opts: &Options, key: &[u8], value: &[u8]) -> bool {
+    opts.blob_value_threshold
+        .is_some_and(|t| value.len() >= t && u32::try_from(value.len()).is_ok())
+        && u32::try_from(key.len()).is_ok()
+}
+
+/// Writes `mem` to table `number` and returns its metadata. Values that
+/// reach `opts.blob_value_threshold` go to blob file `blob_number`, which
+/// must then be `Some`, and the table holds pointers to them; the blob file
+/// is created only if some value is separated. Both files are synced, the
+/// blob file first; their directory entries are not.
 ///
 /// Invariant: flush never deduplicates. Every entry of `mem` is written,
 /// including older versions and tombstones; which versions can be discarded
@@ -1905,11 +1992,14 @@ fn write_level0_table(
     opts: &Options,
     mem: &Arc<MemTable>,
     number: u64,
-) -> Result<FileMetaData> {
+    blob_number: Option<u64>,
+) -> Result<Flushed> {
     use ferrite_core::iter::InternalIterator;
+    use ferrite_core::key::encode_internal_key;
 
     let path = dir.join(FileKind::Table(number).file_name());
-    let build = || -> Result<FileMetaData> {
+    let blob_path = blob_number.map(|b| dir.join(FileKind::Blob(b).file_name()));
+    let build = || -> Result<Flushed> {
         let table_opts = TableOptions {
             block_size: opts.block_size,
             bloom_bits_per_key: opts.bloom_bits_per_key,
@@ -1917,15 +2007,67 @@ fn write_level0_table(
             ..TableOptions::default()
         };
         let mut builder = TableBuilder::new(fs.create(&path)?, table_opts);
+        let mut blob: Option<BlobFileBuilder> = None;
+        let (mut key, mut pointer) = (Vec::new(), Vec::new());
         let mut it = mem.iter();
         it.seek_to_first();
         while it.valid() {
-            builder.add(it.key(), it.value())?;
+            // With separation off, entries are copied without being parsed.
+            let large = match (blob_number, &blob_path) {
+                (Some(blob_number), Some(blob_path)) => {
+                    let parsed = ParsedInternalKey::parse(it.key())
+                        .ok_or_else(|| Error::corruption("malformed key in memtable"))?;
+                    (parsed.kind == ValueKind::Put && separates(opts, parsed.user_key, it.value()))
+                        .then_some((parsed, blob_number, blob_path))
+                }
+                _ => None,
+            };
+            match large {
+                Some((parsed, blob_number, blob_path)) => {
+                    let b = match &mut blob {
+                        Some(b) => b,
+                        None => blob.insert(BlobFileBuilder::new(
+                            fs.create(blob_path)?,
+                            blob_number,
+                            opts.compression,
+                        )?),
+                    };
+                    pointer.clear();
+                    b.add(parsed.user_key, it.value())?.encode_to(&mut pointer);
+                    key.clear();
+                    encode_internal_key(
+                        &mut key,
+                        parsed.user_key,
+                        parsed.seqno,
+                        ValueKind::BlobIndex,
+                    );
+                    builder.add(&key, &pointer)?;
+                }
+                None => builder.add(it.key(), it.value())?,
+            }
             it.next();
         }
-        compaction::finish(number, builder)
+        // The blob file is synced first, so a pointer never names bytes
+        // that are not durable once the table is.
+        let blob = blob
+            .map(|b| -> Result<BlobFileMetaData> {
+                let props = b.finish()?;
+                Ok(BlobFileMetaData {
+                    number: blob_number.expect("a blob file has a number"),
+                    file_size: props.file_size,
+                    record_count: props.record_count,
+                    value_bytes: props.value_bytes,
+                })
+            })
+            .transpose()?;
+        let refs = blob.iter().map(|b| b.number).collect();
+        let table = compaction::finish(number, builder, refs)?;
+        Ok(Flushed { table, blob })
     };
     build().inspect_err(|_| {
         let _ = fs.remove_file(&path);
+        if let Some(blob_path) = &blob_path {
+            let _ = fs.remove_file(blob_path);
+        }
     })
 }

@@ -13,6 +13,7 @@
 //! already running are unaffected: a reader keeps the version it started
 //! with, and so the old files.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use ferrite_core::{Error, InternalKey, Result, SeqNo, ValueKind};
 use ferrite_sstable::{TableBuilder, TableOptions};
 
 use crate::NUM_LEVELS;
+use crate::blob_file::BlobPointer;
 use crate::filename::FileKind;
 use crate::merge::{BoxedIter, MergingIterator};
 use crate::options::Options;
@@ -215,7 +217,8 @@ impl Outputs<'_> {
             ..TableOptions::default()
         };
         let mut outputs = Vec::new();
-        let mut open: Option<(u64, TableBuilder)> = None;
+        // The open output, and the blob files its pointers name so far.
+        let mut open: Option<(u64, TableBuilder, BTreeSet<u64>)> = None;
         let smallest = c.smallest_snapshot.get();
         // The user key of the previous input entry, and that entry's sequence
         // number (`u64::MAX`, above any snapshot, if it had another key).
@@ -258,13 +261,13 @@ impl Outputs<'_> {
             }
             // Split only between user keys: files in a level below L0 must
             // not share one.
-            let full = open.as_ref().is_some_and(|(_, b)| {
+            let full = open.as_ref().is_some_and(|(_, b, _)| {
                 b.estimated_size() >= self.opts.target_file_size
                     && parsed.user_key != last_written.as_slice()
             });
             if full {
-                let (number, builder) = open.take().expect("checked above");
-                outputs.push(finish(number, builder)?);
+                let (number, builder, refs) = open.take().expect("checked above");
+                outputs.push(finish(number, builder, refs.into_iter().collect())?);
             }
             if open.is_none() {
                 if (self.stop)() {
@@ -273,9 +276,14 @@ impl Outputs<'_> {
                 let number = (self.new_file_number)();
                 let file = self.fs.create(&self.path(number))?;
                 created.push(number);
-                open = Some((number, TableBuilder::new(file, table_opts)));
+                open = Some((number, TableBuilder::new(file, table_opts), BTreeSet::new()));
             }
-            let (_, builder) = open.as_mut().expect("opened above");
+            let (_, builder, refs) = open.as_mut().expect("opened above");
+            // Pointers are copied as they are; the output must list the blob
+            // files they name, or those files could be deleted under it.
+            if parsed.kind == ValueKind::BlobIndex {
+                refs.insert(BlobPointer::decode(input.value())?.file_number);
+            }
             builder.add(input.key(), input.value())?;
             if last_written != parsed.user_key {
                 last_written.clear();
@@ -284,8 +292,8 @@ impl Outputs<'_> {
             input.next();
         }
         input.status()?;
-        if let Some((number, builder)) = open {
-            outputs.push(finish(number, builder)?);
+        if let Some((number, builder, refs)) = open {
+            outputs.push(finish(number, builder, refs.into_iter().collect())?);
         }
         Ok(outputs)
     }
@@ -295,17 +303,22 @@ fn cancelled() -> Error {
     Error::from(std::io::Error::other("compaction cancelled by shutdown"))
 }
 
-/// Finishes a table and describes it for the MANIFEST.
-pub(crate) fn finish(number: u64, builder: TableBuilder) -> Result<FileMetaData> {
+/// Finishes a table and describes it for the MANIFEST. `blob_refs` are the
+/// blob files that the table's value pointers name, in any order.
+pub(crate) fn finish(
+    number: u64,
+    builder: TableBuilder,
+    mut blob_refs: Vec<u64>,
+) -> Result<FileMetaData> {
     let props = builder.finish()?;
+    blob_refs.sort_unstable();
+    blob_refs.dedup();
     Ok(FileMetaData {
         number,
         file_size: props.file_size,
         smallest: InternalKey::from_encoded(props.smallest)?,
         largest: InternalKey::from_encoded(props.largest)?,
-        // Value pointers arrive in step 3 of KV-SEPARATION.md, which must
-        // fill this in, or a compaction would drop its outputs' refs.
-        blob_refs: Vec::new(),
+        blob_refs,
     })
 }
 
@@ -403,6 +416,7 @@ mod tests {
         match kind {
             ValueKind::Put => [key, b"@", seq.to_string().as_bytes()].concat(),
             ValueKind::Delete => Vec::new(),
+            ValueKind::BlobIndex => unreachable!("these tests write no pointers"),
         }
     }
 
@@ -440,7 +454,7 @@ mod tests {
                     .add(ikey.as_bytes(), &value_of(key, *seq, *kind))
                     .unwrap();
             }
-            let meta = finish(number, builder).unwrap();
+            let meta = finish(number, builder, Vec::new()).unwrap();
             inputs.push(Arc::new(meta.clone()));
             edit.new_files.push((0, meta));
         }

@@ -33,7 +33,7 @@ impl DbInner {
     /// Iterates `range` in `sv` as of `seq`. Either `sv` was loaded before
     /// `seq` (see [`crate::super_version`]), or `seq` belongs to a registered
     /// snapshot (see [`crate::snapshot`]). Once built, the iterator depends
-    /// on nothing but `sv` and the table cache.
+    /// on nothing but `sv` and the table and blob caches.
     pub(crate) fn scan_at<K: AsRef<[u8]>>(
         &self,
         sv: Arc<SuperVersion>,
@@ -57,6 +57,7 @@ impl DbInner {
         }
         let merged = MergingIterator::new(children);
         let (start, end) = (owned(range.start_bound()), owned(range.end_bound()));
-        Ok(DbIterator::new(merged, sv, seq, start, end))
+        let blobs = Arc::clone(&self.blobs);
+        Ok(DbIterator::new(merged, sv, blobs, seq, start, end))
     }
 }
