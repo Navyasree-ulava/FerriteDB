@@ -36,10 +36,37 @@ perf stat -e cycles,instructions,cache-misses,branch-misses,page-faults \
 ## Memory
 
 * **Peak RSS** comes with every harness report.
-* **Allocation profiling:** [dhat-rs](https://docs.rs/dhat) behind a cargo
-  feature on the bench binary (added in Phase 1) reports allocation counts
-  and sizes per call site. Hot paths (memtable insert, block decode, point
-  reads) should approach zero allocations per operation.
+* **Allocation profiling:** the bench binary's non-default `dhat-heap`
+  feature installs [dhat-rs](https://docs.rs/dhat) as the global allocator and
+  reports allocation counts and sizes per call site. Hot paths (memtable
+  insert, block decode, point reads) should approach zero allocations per
+  operation. From the repository root:
+
+  ```sh
+  cargo run -p ferrite-bench --release --features dhat-heap -- \
+      --engine ferritedb --workload fillrandom --durability buffered -n 50000
+  # profile: bench-data/dhat/ferritedb-Fillrandom.json
+
+  cargo run -p ferrite-bench --release --features dhat-heap -- \
+      --engine ferritedb --workload readrandom -n 50000
+  # profile: bench-data/dhat/ferritedb-Readrandom.json
+  ```
+
+  Open the file in the
+  [DHAT viewer](https://nnethercote.github.io/dh_view/dh_view.html) and sort
+  by "Total (blocks)" for allocation counts. Notes:
+
+  * The path is relative to the working directory, and a later run of the
+    same engine and workload overwrites it.
+  * The profile covers the whole process: preload, timed phase, final flush
+    and background threads. To look at the timed phase alone, keep the stacks
+    that pass through `Client::run`.
+  * The release profile's line tables are enough for `file:line`; do not set
+    `CARGO_PROFILE_RELEASE_DEBUG=0` for these builds.
+  * Profiling slows the run down a lot. The printed throughput and latencies
+    are not benchmark results, and the feature build refuses `--json-out`.
+  * Rebuild without the feature before benchmarking: both builds write the
+    same `target/release/ferrite-bench`.
 * **heaptrack** (Linux) works on the unmodified binary:
   `heaptrack target/profiling/ferrite-bench ...`.
 

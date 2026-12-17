@@ -11,6 +11,28 @@ use ferrite_bench::runner::{self, RunConfig};
 use ferrite_bench::workload::Workload;
 use ferrite_bench::{BenchResult, Durability, engines};
 
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+/// Starts heap profiling. The profile is written when the guard is dropped.
+#[cfg(feature = "dhat-heap")]
+fn start_heap_profiler(cli: &Cli) -> BenchResult<dhat::Profiler> {
+    if cli.json_out.is_some() {
+        return Err("--json-out is not allowed in a dhat-heap build: \
+                    profiled timings are not benchmark results"
+            .into());
+    }
+    let dir = std::path::Path::new("bench-data").join("dhat");
+    std::fs::create_dir_all(&dir)?;
+    eprintln!("dhat-heap build: timings below are NOT benchmark results");
+    Ok(dhat::Profiler::builder()
+        .file_name(dir.join(format!("{}-{:?}.json", cli.engine, cli.workload)))
+        // The default of 10 frames often stops short of the calling code.
+        .trim_backtraces(Some(32))
+        .build())
+}
+
 #[derive(Debug, Parser)]
 #[command(version, about = "Reproducible key-value engine benchmarks")]
 struct Cli {
@@ -92,6 +114,9 @@ fn main() -> BenchResult<()> {
         }
         return Ok(());
     }
+
+    #[cfg(feature = "dhat-heap")]
+    let _profiler = start_heap_profiler(&cli)?;
 
     let cfg = RunConfig {
         engine: cli.engine,

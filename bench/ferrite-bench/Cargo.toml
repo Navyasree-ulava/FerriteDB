@@ -18,6 +18,9 @@ sled = ["dep:sled"]
 fjall = ["dep:fjall"]
 # LMDB is C code, so this needs a C compiler.
 lmdb = ["dep:heed"]
+# Heap profiling with dhat (see docs/PROFILING.md). Replaces the global
+# allocator, so a binary built with it must never produce benchmark numbers.
+dhat-heap = ["dep:dhat"]
 
 [dependencies]
 clap.workspace = true
@@ -26,6 +29,7 @@ serde_json.workspace = true
 hdrhistogram.workspace = true
 tempfile.workspace = true
 ferritedb.workspace = true
+dhat = { version = "0.3", optional = true }
 
 # Comparison engines. Only this crate depends on them.
 redb = { version = "5", optional = true }
