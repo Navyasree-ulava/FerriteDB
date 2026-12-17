@@ -725,3 +725,74 @@ fn stats_match_the_bytes_on_disk() {
     assert_eq!(s.levels[1].filter_skips, 1);
     assert_eq!(s.read_amplification(), Some(0.5));
 }
+
+#[test]
+fn compressed_and_uncompressed_tables_coexist() {
+    use crate::CompressionType::{self, Lz4, None as Raw};
+    use ferrite_core::fs::{FileSystem, MemFs};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let fs = Arc::new(MemFs::new());
+    let dir = Path::new("/db");
+    let open = |compression: CompressionType| {
+        // The default L0 trigger of 4 means only the last phase compacts.
+        let opts = crate::Options {
+            compression,
+            ..crate::Options::default()
+        };
+        crate::Db::open_with_fs(fs.clone() as Arc<dyn FileSystem>, dir, opts).unwrap()
+    };
+    let key = |i: u32| format!("key{i:06}").into_bytes();
+    let value = |i: u32, round: u8| vec![b'a' + round; 200 + (i % 7) as usize];
+    let table_bytes = |db: &crate::Db| -> u64 { db.stats().levels.iter().map(|l| l.bytes).sum() };
+    let check = |db: &crate::Db, rounds: u8| {
+        for round in 0..rounds {
+            for i in (0..1000).map(|i| i * 4 + u32::from(round)) {
+                assert_eq!(db.get(key(i)).unwrap(), Some(value(i, round)), "key {i}");
+            }
+        }
+        let n = db
+            .scan::<&[u8]>(..)
+            .unwrap()
+            .inspect(|e| assert!(e.is_ok()))
+            .count();
+        assert_eq!(n, usize::from(rounds) * 1000);
+    };
+    let fill = |db: &crate::Db, round: u8| {
+        // Interleaved, so the tables overlap and compaction must rewrite them.
+        for i in (0..1000).map(|i| i * 4 + u32::from(round)) {
+            db.put(key(i), value(i, round)).unwrap();
+        }
+        db.flush().unwrap();
+    };
+
+    let db = open(Raw);
+    fill(&db, 0);
+    let raw_bytes = table_bytes(&db);
+    drop(db);
+
+    let db = open(Lz4);
+    check(&db, 1);
+    fill(&db, 1);
+    let lz4_bytes = table_bytes(&db) - raw_bytes;
+    assert!(lz4_bytes < raw_bytes / 2, "{lz4_bytes} vs {raw_bytes}");
+    check(&db, 2);
+    drop(db);
+
+    // Reading compressed tables does not depend on the option.
+    let db = open(Raw);
+    check(&db, 2);
+    fill(&db, 2);
+    drop(db);
+
+    // The fourth L0 table triggers a compaction over both kinds.
+    let db = open(Lz4);
+    fill(&db, 3);
+    db.wait_for_compactions().unwrap();
+    assert_eq!(db.stats().levels[0].files, 0, "L0 was compacted");
+    check(&db, 4);
+    drop(db);
+
+    check(&open(Raw), 4);
+}

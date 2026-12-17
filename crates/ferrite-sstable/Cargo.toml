@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 ferrite-core.workspace = true
 ferrite-cache.workspace = true
+lz4_flex.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

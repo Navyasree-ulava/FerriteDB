@@ -1,5 +1,6 @@
 //! Database configuration.
 
+pub use ferrite_sstable::CompressionType;
 pub use ferrite_wal::RecoveryMode;
 
 /// When a write is acknowledged relative to it reaching stable storage.
@@ -44,6 +45,17 @@ pub struct Options {
     /// Bloom filter bits per key; 0 disables filters. 10 gives about a 1%
     /// false-positive rate. Applies to tables written from now on.
     pub bloom_bits_per_key: u32,
+    /// Compression for SSTable data blocks; off by default. A block that
+    /// does not shrink by at least 12.5% is stored raw. Index and filter
+    /// blocks are never compressed. The block cache holds decompressed
+    /// blocks, so `block_cache_bytes` counts decompressed bytes.
+    ///
+    /// Applies to tables written from now on, by flushes and compactions;
+    /// existing tables are read as they are, so the setting can be changed
+    /// between opens. Builds of FerriteDB from before LZ4 support cannot read
+    /// a database that contains LZ4 tables, even after the option has been
+    /// turned off again, until no such table remains.
+    pub compression: CompressionType,
     /// Block cache capacity in bytes; 0 disables the cache.
     pub block_cache_bytes: usize,
     /// Number of L0 files that triggers compacting them into L1.
@@ -114,6 +126,7 @@ impl Default for Options {
             max_write_buffer_number: 2,
             block_size: 4 * 1024,
             bloom_bits_per_key: 10,
+            compression: CompressionType::None,
             block_cache_bytes: 64 * 1024 * 1024,
             level0_file_compaction_trigger: 4,
             level0_slowdown_writes_trigger: 8,

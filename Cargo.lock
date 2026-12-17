@@ -586,6 +586,7 @@ version = "0.1.0"
 dependencies = [
  "ferrite-cache",
  "ferrite-core",
+ "lz4_flex",
  "proptest",
 ]
 

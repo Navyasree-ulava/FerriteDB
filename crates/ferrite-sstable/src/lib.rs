@@ -19,6 +19,10 @@
 //! Every block is followed by a 5-byte trailer: a compression type byte and
 //! a masked CRC32C over the block contents plus that byte.
 //!
+//! Data blocks may be LZ4-compressed, each on its own (see
+//! [`CompressionType`]); all other blocks are always stored raw. The checksum
+//! and the block handle cover the bytes as stored.
+//!
 //! Inside a data block, each entry stores only the suffix of its key that
 //! differs from the previous key. Every `restart_interval` entries the full
 //! key is stored and its offset recorded, so a lookup binary-searches the
@@ -29,6 +33,7 @@ use ferrite_core::coding::{decode_varint64, put_varint64};
 mod block;
 mod block_builder;
 mod bloom;
+mod compression;
 mod footer;
 mod table;
 mod table_builder;
@@ -73,7 +78,8 @@ pub enum CompressionType {
     /// Stored as is.
     #[default]
     None = 0,
-    /// LZ4 block compression (Phase 5).
+    /// LZ4 block compression: the decompressed length as a little-endian
+    /// `u32`, followed by one raw LZ4 block.
     Lz4 = 1,
 }
 

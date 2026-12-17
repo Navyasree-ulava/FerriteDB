@@ -9,6 +9,7 @@ use ferrite_core::{Error, Result, checksum};
 
 use crate::block::{Block, BlockIter};
 use crate::bloom::Filter;
+use crate::compression;
 use crate::footer::{FOOTER_SIZE, Footer};
 use crate::{BLOCK_TRAILER_SIZE, BlockCache, BlockHandle, CompressionType, FILTER_NAME};
 
@@ -60,6 +61,11 @@ impl Table {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn index_for_test(&self) -> &Arc<Block> {
+        &self.index
+    }
+
     /// The file number this table was opened with.
     pub fn file_number(&self) -> u64 {
         self.file_number
@@ -76,7 +82,7 @@ impl Table {
     }
 
     fn block(&self, handle: BlockHandle, fill_cache: bool) -> Result<Arc<Block>> {
-        let read = || read_block(self.file.as_ref(), self.file_number, self.data_end, handle);
+        let read = || read_data_block(self.file.as_ref(), self.file_number, self.data_end, handle);
         let Some(cache) = &self.cache else {
             return read();
         };
@@ -149,7 +155,7 @@ fn read_filter(
     while it.valid() {
         if it.key() == FILTER_NAME {
             let handle = decode_handle(it.value(), file_number)?;
-            let contents = read_contents(file, file_number, data_end, handle)?;
+            let contents = read_raw_contents(file, file_number, data_end, handle)?;
             return Filter::new(contents).map(Some);
         }
         it.next();
@@ -158,24 +164,55 @@ fn read_filter(
     Ok(None)
 }
 
-/// Reads and verifies one block.
+/// Reads, verifies and if necessary decompresses one data block.
+fn read_data_block(
+    file: &dyn RandomAccessFile,
+    file_number: u64,
+    data_end: u64,
+    handle: BlockHandle,
+) -> Result<Arc<Block>> {
+    let (stored, ty) = read_contents(file, file_number, data_end, handle)?;
+    let contents = match ty {
+        CompressionType::None => stored,
+        CompressionType::Lz4 => compression::decompress(&stored)
+            .map_err(|what| Error::corruption(format!("table {file_number}: {what}")))?,
+    };
+    Ok(Arc::new(Block::new(contents)?))
+}
+
+/// Reads and verifies one block that is never compressed (index, metaindex).
 fn read_block(
     file: &dyn RandomAccessFile,
     file_number: u64,
     data_end: u64,
     handle: BlockHandle,
 ) -> Result<Arc<Block>> {
-    let contents = read_contents(file, file_number, data_end, handle)?;
+    let contents = read_raw_contents(file, file_number, data_end, handle)?;
     Ok(Arc::new(Block::new(contents)?))
 }
 
-/// Reads a block's contents, verifying its trailer and bounds.
-fn read_contents(
+/// Reads the contents of a block that must not be compressed.
+fn read_raw_contents(
     file: &dyn RandomAccessFile,
     file_number: u64,
     data_end: u64,
     handle: BlockHandle,
 ) -> Result<Vec<u8>> {
+    match read_contents(file, file_number, data_end, handle)? {
+        (contents, CompressionType::None) => Ok(contents),
+        _ => Err(Error::corruption(format!(
+            "table {file_number}: compressed index or meta block"
+        ))),
+    }
+}
+
+/// Reads a block as stored, verifying its trailer and bounds.
+fn read_contents(
+    file: &dyn RandomAccessFile,
+    file_number: u64,
+    data_end: u64,
+    handle: BlockHandle,
+) -> Result<(Vec<u8>, CompressionType)> {
     let corrupt = |what: &str| Error::corruption(format!("table {file_number}: {what}"));
     let len = usize::try_from(handle.size)
         .ok()
@@ -194,13 +231,9 @@ fn read_contents(
     if checksum::unmask(stored) != actual {
         return Err(corrupt("block checksum mismatch"));
     }
-    match CompressionType::try_from(ty) {
-        Ok(CompressionType::None) => {}
-        Ok(CompressionType::Lz4) => return Err(corrupt("LZ4 blocks are not supported yet")),
-        Err(_) => return Err(corrupt("unknown compression type")),
-    }
+    let ty = CompressionType::try_from(ty).map_err(|_| corrupt("unknown compression type"))?;
     buf.truncate(contents_len);
-    Ok(buf)
+    Ok((buf, ty))
 }
 
 fn decode_handle(src: &[u8], file_number: u64) -> Result<BlockHandle> {

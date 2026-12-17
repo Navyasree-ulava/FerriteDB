@@ -71,6 +71,6 @@
 pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};
 pub use ferrite_lsm::{
-    BatchEntry, Db, DbIterator, Durability, LevelStats, Options, RecoveryMode, Snapshot, Stats,
-    Transaction, TxnIterator, WriteBatch,
+    BatchEntry, CompressionType, Db, DbIterator, Durability, LevelStats, Options, RecoveryMode,
+    Snapshot, Stats, Transaction, TxnIterator, WriteBatch,
 };

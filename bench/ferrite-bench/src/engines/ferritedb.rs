@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ferritedb::{Db, Options, WriteBatch};
+use ferritedb::{CompressionType, Db, Options, WriteBatch};
 
 use super::KvEngine;
 use crate::report::EngineSnapshot;
@@ -59,9 +59,17 @@ fn set_option(options: &mut Options, key: &str, value: &str) -> BenchResult<Stri
             options.write_buffer_size = v;
             Ok(v.to_string())
         }
+        "compression" => {
+            options.compression = match value {
+                "none" => CompressionType::None,
+                "lz4" => CompressionType::Lz4,
+                _ => return Err(bad("none or lz4").into()),
+            };
+            Ok(value.to_owned())
+        }
         _ => Err(format!(
             "--ferrite-opt: unknown key {key:?}; expected concurrent_memtable_writes, \
-             block_cache_bytes or write_buffer_size"
+             block_cache_bytes, write_buffer_size or compression"
         )
         .into()),
     }
@@ -197,6 +205,7 @@ mod tests {
             "write_buffer_size=04096",
             "concurrent_memtable_writes=false",
             "block_cache_bytes=0",
+            "compression=lz4",
         ])
         .unwrap();
         let mut options = Options::default();
@@ -207,6 +216,7 @@ mod tests {
         assert_eq!(opts["write_buffer_size"], "4096");
         assert!(!options.concurrent_memtable_writes);
         assert_eq!(options.block_cache_bytes, 0);
+        assert_eq!(options.compression, CompressionType::Lz4);
 
         for (args, message) in [
             (vec!["nope=1"], "unknown key"),
@@ -214,6 +224,7 @@ mod tests {
             (vec!["block_cache_bytes=lots"], "a number of bytes"),
             (vec!["write_buffer_size=0"], "a positive number"),
             (vec!["concurrent_memtable_writes=1"], "true or false"),
+            (vec!["compression=zstd"], "none or lz4"),
             (
                 vec!["block_cache_bytes=1", "block_cache_bytes=2"],
                 "more than once",

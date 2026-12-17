@@ -224,7 +224,22 @@ reader clones the `Arc` once and works from that consistent view.
   `BlockHandle` (offset, size).
 * **Footer**: handles of the metaindex and index blocks, format version,
   magic `FERRITE1`.
-* Each block ends with a compression byte and a masked CRC32C.
+* Each block ends with a compression byte (0 = raw, 1 = LZ4) and a masked
+  CRC32C over the stored bytes plus that byte.
+
+**Compression** (`Options::compression`, off by default) applies to data blocks
+only; index, metaindex and filter blocks are always raw. An LZ4 block is stored
+as its decompressed length (`u32`, little endian) followed by one raw LZ4
+block. The choice is per block: one that does not shrink by at least 12.5%, or
+is larger than 64 MiB, is stored raw. A reader checks the length against both
+that limit and LZ4's maximum expansion ratio before allocating, so a damaged
+block is a corruption error even if its checksum matches. The block cache holds
+decompressed blocks and is charged their decompressed size.
+
+Tables with and without compression can coexist in one database, and the format
+version is unchanged: newer builds read older tables. The reverse does not hold
+for LZ4. A build from before LZ4 support reports corruption on the first
+compressed block it reads, so it cannot use a database containing LZ4 tables.
 
 ## Compaction
 

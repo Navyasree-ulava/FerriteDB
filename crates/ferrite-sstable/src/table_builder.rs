@@ -6,6 +6,7 @@ use ferrite_core::{Result, checksum};
 
 use crate::block_builder::BlockBuilder;
 use crate::bloom;
+use crate::compression;
 use crate::footer::Footer;
 use crate::{
     BlockHandle, CompressionType, DEFAULT_BLOCK_SIZE, DEFAULT_BLOOM_BITS_PER_KEY,
@@ -21,6 +22,9 @@ pub struct TableOptions {
     pub restart_interval: usize,
     /// Bloom filter bits per user key; 0 writes no filter.
     pub bloom_bits_per_key: u32,
+    /// Compression for data blocks. A block that does not shrink by at least
+    /// 12.5% is stored raw.
+    pub compression: CompressionType,
 }
 
 impl Default for TableOptions {
@@ -29,6 +33,7 @@ impl Default for TableOptions {
             block_size: DEFAULT_BLOCK_SIZE,
             restart_interval: DEFAULT_RESTART_INTERVAL,
             bloom_bits_per_key: DEFAULT_BLOOM_BITS_PER_KEY,
+            compression: CompressionType::None,
         }
     }
 }
@@ -122,20 +127,32 @@ impl TableBuilder {
         // the index smaller; that is a Phase 5 optimization.)
         let last_key = self.data_block.last_key().to_vec();
         let contents = self.data_block.finish();
-        let handle = self.write_block(&contents)?;
+        let compressed = match self.opts.compression {
+            CompressionType::None => None,
+            CompressionType::Lz4 => compression::compress(&contents),
+        };
+        let handle = match &compressed {
+            Some(stored) => self.write_block_as(stored, CompressionType::Lz4)?,
+            None => self.write_block(&contents)?,
+        };
         let mut encoded = Vec::with_capacity(BlockHandle::MAX_ENCODED_LEN);
         handle.encode_to(&mut encoded);
         self.index_block.add(&last_key, &encoded);
         Ok(())
     }
 
-    /// Writes block contents plus trailer, returning the block's handle.
+    /// Writes an uncompressed block plus trailer, returning the block's handle.
     fn write_block(&mut self, contents: &[u8]) -> Result<BlockHandle> {
+        self.write_block_as(contents, CompressionType::None)
+    }
+
+    /// Writes `contents`, already encoded as `ty`, plus trailer.
+    fn write_block_as(&mut self, contents: &[u8], ty: CompressionType) -> Result<BlockHandle> {
         let handle = BlockHandle {
             offset: self.offset,
             size: contents.len() as u64,
         };
-        let ty = CompressionType::None as u8;
+        let ty = ty as u8;
         let crc = checksum::mask(checksum::extend(checksum::crc32c(contents), &[ty]));
         let mut trailer = [0u8; crate::BLOCK_TRAILER_SIZE];
         trailer[0] = ty;

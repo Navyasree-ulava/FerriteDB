@@ -1911,6 +1911,7 @@ fn write_level0_table(
         let table_opts = TableOptions {
             block_size: opts.block_size,
             bloom_bits_per_key: opts.bloom_bits_per_key,
+            compression: opts.compression,
             ..TableOptions::default()
         };
         let mut builder = TableBuilder::new(fs.create(&path)?, table_opts);

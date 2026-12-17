@@ -56,7 +56,7 @@ mod txn_tests;
 pub use batch::{BatchEntry, WriteBatch};
 pub use db::Db;
 pub use db_iter::DbIterator;
-pub use options::{Durability, Options, RecoveryMode};
+pub use options::{CompressionType, Durability, Options, RecoveryMode};
 pub use snapshot::Snapshot;
 pub use stats::{LevelStats, Stats};
 pub use txn::{Transaction, TxnIterator};

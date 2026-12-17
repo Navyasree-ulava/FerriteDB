@@ -22,6 +22,7 @@ ferritedb = { path = "crates/ferritedb" }
 
 # Engine dependencies
 arc-swap = "1.9"
+lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 # Benchmark harness. Comparison engines live only in bench/ and are never
 # linked into the engine crates.

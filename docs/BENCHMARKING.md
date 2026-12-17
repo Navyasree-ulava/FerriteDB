@@ -126,6 +126,7 @@ diagnosing or tuning runs. It is an error with any other engine.
 | `concurrent_memtable_writes` | `true` or `false` |
 | `block_cache_bytes` | bytes; `0` disables the cache |
 | `write_buffer_size` | bytes, greater than 0 |
+| `compression` | `none` or `lz4` |
 
 The overrides are recorded in the report as `ferrite_opts` (absent when there
 are none). `bench/summarize.py` gives each combination of `--txn`, `--settle`
