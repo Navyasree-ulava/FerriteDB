@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ferrite_core::iter::InternalIterator;
-use ferrite_core::key::{ParsedInternalKey, TRAILER_LEN, encode_internal_key, pack_trailer};
+use ferrite_core::key::{LookupKey, ParsedInternalKey, pack_trailer};
 use ferrite_core::{Result, SeqNo, ValueKind};
 
 use crate::skiplist::{Position, SkipList};
@@ -39,10 +39,9 @@ impl MemTable {
 
     /// Looks up the newest version of `user_key` visible at `snapshot`.
     pub fn get(&self, user_key: &[u8], snapshot: SeqNo) -> Lookup {
-        let mut target = Vec::with_capacity(user_key.len() + TRAILER_LEN);
-        encode_internal_key(&mut target, user_key, snapshot, ValueKind::SEEK);
+        let target = LookupKey::new(user_key, snapshot);
         let mut cursor = self.list.cursor();
-        cursor.seek(&target);
+        cursor.seek(target.as_bytes());
         if !cursor.valid() {
             return Lookup::NotFound;
         }
@@ -59,10 +58,9 @@ impl MemTable {
     /// `user_key`, whatever its sequence number, or `None` if the memtable
     /// holds no version of it.
     pub fn latest(&self, user_key: &[u8]) -> Option<(SeqNo, ValueKind)> {
-        let mut target = Vec::with_capacity(user_key.len() + TRAILER_LEN);
-        encode_internal_key(&mut target, user_key, SeqNo::MAX, ValueKind::SEEK);
+        let target = LookupKey::new(user_key, SeqNo::MAX);
         let mut cursor = self.list.cursor();
-        cursor.seek(&target);
+        cursor.seek(target.as_bytes());
         if !cursor.valid() {
             return None;
         }

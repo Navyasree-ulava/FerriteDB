@@ -140,6 +140,43 @@ pub fn encode_internal_key(dst: &mut Vec<u8>, user_key: &[u8], seq: SeqNo, kind:
     dst.extend_from_slice(&pack_trailer(seq, kind).to_le_bytes());
 }
 
+/// The encoded key a point lookup seeks to, the same bytes as
+/// [`InternalKey::for_lookup`] but held inline when the user key is short, so
+/// that building one per read does not allocate.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LookupKey(LookupRepr);
+
+#[derive(Debug)]
+enum LookupRepr {
+    Inline { buf: [u8; 64], len: usize },
+    Heap(InternalKey),
+}
+
+impl LookupKey {
+    /// Encodes the lookup key for reading `user_key` as of `seq`.
+    #[inline]
+    pub fn new(user_key: &[u8], seq: SeqNo) -> Self {
+        let len = user_key.len() + TRAILER_LEN;
+        let mut buf = [0; 64];
+        if len > buf.len() {
+            return LookupKey(LookupRepr::Heap(InternalKey::for_lookup(user_key, seq)));
+        }
+        buf[..user_key.len()].copy_from_slice(user_key);
+        buf[user_key.len()..len].copy_from_slice(&pack_trailer(seq, ValueKind::SEEK).to_le_bytes());
+        LookupKey(LookupRepr::Inline { buf, len })
+    }
+
+    /// The encoded bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.0 {
+            LookupRepr::Inline { buf, len } => &buf[..*len],
+            LookupRepr::Heap(key) => key.as_bytes(),
+        }
+    }
+}
+
 /// Compares two encoded internal keys: user key ascending, trailer descending.
 ///
 /// Inputs shorter than [`TRAILER_LEN`] are treated as bare user keys with a
@@ -228,6 +265,22 @@ impl fmt::Debug for InternalKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_key_matches_internal_key() {
+        for len in 0..=130 {
+            let user_key = vec![0xab; len];
+            for seq in [SeqNo::ZERO, SeqNo(12345), SeqNo::MAX] {
+                let key = LookupKey::new(&user_key, seq);
+                assert_eq!(
+                    key.as_bytes(),
+                    InternalKey::for_lookup(&user_key, seq).as_bytes()
+                );
+                let inline = matches!(key.0, LookupRepr::Inline { .. });
+                assert_eq!(inline, len + TRAILER_LEN <= 64);
+            }
+        }
+    }
 
     fn seq(v: u64) -> SeqNo {
         SeqNo::new(v).unwrap()

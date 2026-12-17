@@ -108,8 +108,8 @@ use std::time::{Duration, Instant};
 
 use ferrite_cache::{Cache, Policy};
 use ferrite_core::fs::{FileLock, FileSystem, StdFs};
-use ferrite_core::key::ParsedInternalKey;
-use ferrite_core::{Error, InternalKey, Result, SeqNo, ValueKind};
+use ferrite_core::key::{LookupKey, ParsedInternalKey};
+use ferrite_core::{Error, Result, SeqNo, ValueKind};
 use ferrite_memtable::{Lookup, MemTable};
 use ferrite_sstable::{TableBuilder, TableOptions};
 use ferrite_wal::{LogReader, LogWriter};
@@ -412,16 +412,12 @@ impl Db {
 
     /// Sets `key` to `value` with the default durability.
     pub fn put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<()> {
-        let mut b = WriteBatch::new();
-        b.put(key, value);
-        self.write(&b)
+        self.write_owned(WriteBatch::single_put(key.as_ref(), value.as_ref()))
     }
 
     /// Removes `key` with the default durability.
     pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<()> {
-        let mut b = WriteBatch::new();
-        b.delete(key);
-        self.write(&b)
+        self.write_owned(WriteBatch::single_delete(key.as_ref()))
     }
 
     /// Applies a batch atomically with the default durability.
@@ -434,8 +430,19 @@ impl Db {
         if batch.is_empty() {
             return Ok(());
         }
+        self.enqueue(batch.clone(), durability)
+    }
+
+    /// [`write`](Self::write) for a batch the caller is done with, which
+    /// saves copying it into the queue.
+    fn write_owned(&self, batch: WriteBatch) -> Result<()> {
+        debug_assert!(!batch.is_empty());
+        self.enqueue(batch, self.inner.opts.durability)
+    }
+
+    fn enqueue(&self, batch: WriteBatch, durability: Durability) -> Result<()> {
         self.inner
-            .join_queue(Writer::new(Some(batch.clone()), durability))
+            .join_queue(Writer::new(Some(batch), durability))
             .map(|_| ())
     }
 
@@ -1523,7 +1530,7 @@ impl DbInner {
                 Lookup::NotFound => {}
             }
         }
-        let target = InternalKey::for_lookup(key, seq);
+        let target = LookupKey::new(key, seq);
         // L0 files overlap, so try each, newest first. A deeper level has at
         // most one file that can hold the key, and holds older data than the
         // levels above it.
@@ -1544,15 +1551,17 @@ impl DbInner {
                 continue;
             }
             add(&self.counters.levels[level].tables_searched, 1);
-            if let Some((k, v)) = table.seek_entry(target.as_bytes())? {
-                let parsed = ParsedInternalKey::parse(&k)
+            // `Some(None)` is a tombstone for `key`: stop searching.
+            let found = table.seek_entry_with(target.as_bytes(), |k, v| {
+                let parsed = ParsedInternalKey::parse(k)
                     .ok_or_else(|| Error::corruption("malformed key in table"))?;
-                if parsed.user_key == key {
-                    return Ok(match parsed.kind {
-                        ValueKind::Put => Some(v),
-                        ValueKind::Delete => None,
-                    });
-                }
+                Ok::<_, Error>((parsed.user_key == key).then(|| match parsed.kind {
+                    ValueKind::Put => Some(v.to_vec()),
+                    ValueKind::Delete => None,
+                }))
+            })?;
+            if let Some(found) = found.transpose()?.flatten() {
+                return Ok(found);
             }
         }
         Ok(None)
@@ -1570,7 +1579,7 @@ impl DbInner {
                 return Ok(Some(seq));
             }
         }
-        let target = InternalKey::for_lookup(key, SeqNo::MAX);
+        let target = LookupKey::new(key, SeqNo::MAX);
         // Same order as `get_at`: every source is newer than the ones after
         // it, so the first that holds the key holds its newest version.
         let version = &sv.version;
@@ -1587,12 +1596,13 @@ impl DbInner {
             if !table.may_contain(key) {
                 continue;
             }
-            if let Some((k, _)) = table.seek_entry(target.as_bytes())? {
-                let parsed = ParsedInternalKey::parse(&k)
+            let found = table.seek_entry_with(target.as_bytes(), |k, _| {
+                let parsed = ParsedInternalKey::parse(k)
                     .ok_or_else(|| Error::corruption("malformed key in table"))?;
-                if parsed.user_key == key {
-                    return Ok(Some(parsed.seqno));
-                }
+                Ok::<_, Error>((parsed.user_key == key).then_some(parsed.seqno))
+            })?;
+            if let Some(seq) = found.transpose()?.flatten() {
+                return Ok(Some(seq));
             }
         }
         Ok(None)

@@ -11,7 +11,7 @@
 //! Entry `i` is applied with sequence number `base_seq + i`.
 
 use ferrite_core::coding::{
-    decode_fixed32, decode_fixed64, decode_length_prefixed, put_length_prefixed,
+    decode_fixed32, decode_fixed64, decode_length_prefixed, put_length_prefixed, varint_len,
 };
 use ferrite_core::{Error, Result, SeqNo, ValueKind};
 
@@ -53,6 +53,27 @@ impl WriteBatch {
     /// Creates an empty batch.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A batch holding one put, in a single allocation of its exact size.
+    pub(crate) fn single_put(key: &[u8], value: &[u8]) -> Self {
+        let mut b = Self::with_entry_bytes(prefixed_len(key) + prefixed_len(value));
+        b.put(key, value);
+        b
+    }
+
+    /// A batch holding one delete, in a single allocation of its exact size.
+    pub(crate) fn single_delete(key: &[u8]) -> Self {
+        let mut b = Self::with_entry_bytes(prefixed_len(key));
+        b.delete(key);
+        b
+    }
+
+    /// An empty batch with room for one entry whose fields take `fields` bytes.
+    fn with_entry_bytes(fields: usize) -> Self {
+        let mut rep = Vec::with_capacity(HEADER + 1 + fields);
+        rep.resize(HEADER, 0);
+        WriteBatch { rep }
     }
 
     /// Queues a put.
@@ -164,6 +185,11 @@ impl WriteBatch {
     }
 }
 
+/// Encoded size of one length-prefixed field.
+fn prefixed_len(data: &[u8]) -> usize {
+    varint_len(data.len() as u64) + data.len()
+}
+
 fn decode_entry(src: &[u8]) -> Result<(BatchEntry<'_>, usize)> {
     let bad = || Error::corruption("malformed write batch entry");
     let kind = ValueKind::try_from(*src.first().ok_or_else(bad)?).map_err(|_| bad())?;
@@ -211,6 +237,24 @@ mod tests {
         b.clear();
         assert!(b.is_empty());
         assert_eq!(b.iter().count(), 0);
+    }
+
+    #[test]
+    fn single_entry_batches_are_allocated_once() {
+        for len in [0, 1, 127, 128, 20_000] {
+            let (key, value) = (vec![b'k'; len], vec![b'v'; len + 1]);
+            let put = WriteBatch::single_put(&key, &value);
+            let mut want = WriteBatch::new();
+            want.put(&key, &value);
+            assert_eq!(put, want);
+            assert_eq!(put.rep.capacity(), put.rep.len());
+
+            let delete = WriteBatch::single_delete(&key);
+            let mut want = WriteBatch::new();
+            want.delete(&key);
+            assert_eq!(delete, want);
+            assert_eq!(delete.rep.capacity(), delete.rep.len());
+        }
     }
 
     #[test]

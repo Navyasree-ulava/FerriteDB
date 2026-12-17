@@ -103,6 +103,17 @@ impl Table {
     /// Returns the first entry with internal key >= `target`, if any. The
     /// caller decides whether its user key matches.
     pub fn seek_entry(&self, target: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.seek_entry_with(target, |k, v| (k.to_vec(), v.to_vec()))
+    }
+
+    /// Like [`Table::seek_entry`], but lends the key and value to `f` instead
+    /// of copying them, so a point lookup copies only what it returns.
+    #[doc(hidden)]
+    pub fn seek_entry_with<R>(
+        &self,
+        target: &[u8],
+        f: impl FnOnce(&[u8], &[u8]) -> R,
+    ) -> Result<Option<R>> {
         let mut index = BlockIter::new(Arc::clone(&self.index));
         index.seek(target);
         // The first block whose last key is >= target holds the answer.
@@ -114,7 +125,7 @@ impl Table {
         let mut data = BlockIter::new(self.read_block(handle)?);
         data.seek(target);
         if data.valid() {
-            return Ok(Some((data.key().to_vec(), data.value().to_vec())));
+            return Ok(Some(f(data.key(), data.value())));
         }
         data.status()?;
         Ok(None)
