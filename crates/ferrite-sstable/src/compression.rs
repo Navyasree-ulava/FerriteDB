@@ -1,4 +1,4 @@
-//! LZ4 compression of data blocks.
+//! LZ4 compression of data blocks and blob values.
 //!
 //! A compressed block is the decompressed length as a little-endian `u32`,
 //! followed by one raw LZ4 block.
@@ -7,7 +7,7 @@ use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 
 /// Largest block that is compressed, and so the largest length a reader
 /// accepts. A block only gets this big by holding a huge entry.
-pub(crate) const MAX_DECOMPRESSED_SIZE: usize = 64 << 20;
+pub const MAX_DECOMPRESSED_SIZE: usize = 64 << 20;
 
 /// No LZ4 block expands by more than this: one byte of a length run adds at
 /// most 255 bytes of output.
@@ -17,7 +17,7 @@ const PREFIX: usize = 4;
 
 /// Returns the stored form of `raw`, or `None` if it should be stored raw
 /// because compression saves less than 12.5% or the block is too large.
-pub(crate) fn compress(raw: &[u8]) -> Option<Vec<u8>> {
+pub fn compress(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() > MAX_DECOMPRESSED_SIZE {
         return None;
     }
@@ -30,7 +30,7 @@ pub(crate) fn compress(raw: &[u8]) -> Option<Vec<u8>> {
 
 /// Decodes what [`compress`] produced. The input is untrusted even though its
 /// checksum matched: the claimed length is validated before it is allocated.
-pub(crate) fn decompress(stored: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub fn decompress(stored: &[u8]) -> Result<Vec<u8>, &'static str> {
     let (prefix, data) = stored
         .split_first_chunk::<PREFIX>()
         .ok_or("compressed block is too short")?;

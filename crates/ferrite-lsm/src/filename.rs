@@ -4,6 +4,7 @@
 //! |--------------------|--------------------------------------------|
 //! | `000042.log`       | write-ahead log segment                     |
 //! | `000043.sst`       | sorted string table                         |
+//! | `000045.blob`      | large values stored outside the tables      |
 //! | `MANIFEST-000007`  | log of version edits                        |
 //! | `CURRENT`          | name of the live MANIFEST, plus a newline   |
 //! | `LOCK`             | held while a process has the database open  |
@@ -25,6 +26,8 @@ pub enum FileKind {
     Wal(u64),
     /// Sorted string table.
     Table(u64),
+    /// Blob file holding values stored outside the tables.
+    Blob(u64),
     /// Manifest log.
     Manifest(u64),
     /// The `CURRENT` pointer.
@@ -41,6 +44,7 @@ impl FileKind {
         match self {
             FileKind::Wal(n) => format!("{n:06}.log"),
             FileKind::Table(n) => format!("{n:06}.sst"),
+            FileKind::Blob(n) => format!("{n:06}.blob"),
             FileKind::Manifest(n) => format!("MANIFEST-{n:06}"),
             FileKind::Current => CURRENT.to_owned(),
             FileKind::Lock => LOCK.to_owned(),
@@ -64,6 +68,7 @@ impl FileKind {
         match ext {
             "log" => Some(FileKind::Wal(n)),
             "sst" => Some(FileKind::Table(n)),
+            "blob" => Some(FileKind::Blob(n)),
             "tmp" => Some(FileKind::Temp(n)),
             _ => None,
         }
@@ -87,6 +92,7 @@ mod tests {
         for kind in [
             FileKind::Wal(1),
             FileKind::Table(42),
+            FileKind::Blob(123),
             FileKind::Manifest(7),
             FileKind::Current,
             FileKind::Lock,

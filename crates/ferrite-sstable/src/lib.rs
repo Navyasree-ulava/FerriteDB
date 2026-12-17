@@ -33,7 +33,7 @@ use ferrite_core::coding::{decode_varint64, put_varint64};
 mod block;
 mod block_builder;
 mod bloom;
-mod compression;
+pub mod compression;
 mod footer;
 mod table;
 mod table_builder;

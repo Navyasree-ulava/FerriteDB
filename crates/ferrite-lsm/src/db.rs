@@ -280,7 +280,7 @@ impl Db {
             && fs.list_dir(&dir)?.iter().any(|name| {
                 matches!(
                     FileKind::parse(name),
-                    Some(FileKind::Wal(_) | FileKind::Table(_))
+                    Some(FileKind::Wal(_) | FileKind::Table(_) | FileKind::Blob(_))
                 )
             })
         {
@@ -1463,6 +1463,8 @@ impl DbInner {
                 Some(FileKind::Wal(n)) => n < log_number,
                 Some(FileKind::Table(n)) | Some(FileKind::Manifest(n)) => !live.contains(&n),
                 Some(FileKind::Temp(_)) => true,
+                // Kept until blob liveness is tracked (KV-SEPARATION.md, step 3).
+                Some(FileKind::Blob(_)) => false,
                 Some(FileKind::Current | FileKind::Lock) | None => false,
             })
             .collect())

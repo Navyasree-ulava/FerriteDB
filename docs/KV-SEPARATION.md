@@ -34,8 +34,10 @@ record*: masked crc32c u32 | key_len u32 | stored_len u32 | compression u8 | use
 footer : record count u64 | value bytes u64 | masked crc32c u32 | magic "FERBLOB1"
 ```
 
-* The CRC covers everything in the record after itself, so a flipped length
-  is caught before it is used.
+* Fixed-width integers are little-endian. A record's CRC covers everything in
+  the record after itself, so a flipped length is caught before it is used.
+  The footer's CRC covers the two counters before it. `value bytes` is the sum
+  of `stored_len`, that is, after compression.
 * `compression` is 0 (raw) or 1 (LZ4). An LZ4 value uses the SSTable encoding
   (`u32` decompressed length + raw LZ4 block) and the same rules: keep it only
   if it shrinks by 12.5%, never above 64 MiB. `ferrite-sstable`'s
@@ -44,13 +46,17 @@ footer : record count u64 | value bytes u64 | masked crc32c u32 | magic "FERBLOB
 * The user key is stored so a read can check the pointer leads to its key.
   Values of 4 GiB or more stay inline (the lengths are `u32`).
 
-**Bounded decoding.** A reader never allocates from an unchecked length. Before
-it reads, it checks `offset + size <= file_size`, where `file_size` comes from
-the MANIFEST, not from the file, and `size >= 13`. After one `read_exact_at`
-of `size` bytes, it checks the CRC, then
-`13 + key_len + stored_len == size`, then that the key matches, then LZ4's
-length limit and expansion ratio. Any failure is `Error::Corruption`, never a
-panic.
+**Bounded decoding.** A reader never allocates from an unchecked length.
+`file_size` comes from the MANIFEST; a file that is now shorter than that is
+rejected first. Before it allocates or reads, the reader checks that the record
+lies between the header and the footer (`offset >= 12`,
+`offset + size <= file_size - 28`, without overflow) and that
+`13 + key length <= size <= 13 + key length + u32::MAX`, using the length of the
+key being looked up. The allocation is fallible. After one `read_exact_at` of
+`size` bytes, it checks the CRC, then `13 + key_len + stored_len == size`, then
+that the key matches, then LZ4's length limit and expansion ratio. A failed
+check is `Error::Corruption`, never a panic; I/O and allocation failures are
+`Error::Io`.
 
 ### Value pointer
 

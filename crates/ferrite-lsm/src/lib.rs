@@ -19,6 +19,7 @@
 //!   transactions ([`Transaction`]) on top of them.
 
 pub mod batch;
+pub mod blob_file;
 mod compaction;
 mod db;
 mod db_iter;

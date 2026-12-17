@@ -122,6 +122,7 @@ impl VersionSet {
             .filter_map(|name| match FileKind::parse(name)? {
                 FileKind::Wal(n)
                 | FileKind::Table(n)
+                | FileKind::Blob(n)
                 | FileKind::Manifest(n)
                 | FileKind::Temp(n) => Some(n),
                 FileKind::Current | FileKind::Lock => None,
