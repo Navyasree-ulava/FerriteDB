@@ -156,6 +156,11 @@ impl BlobFileBuilder {
         Ok(pointer)
     }
 
+    /// Bytes written so far, header included and footer not.
+    pub fn size(&self) -> u64 {
+        self.offset
+    }
+
     /// Writes the footer and syncs the file. The caller still has to sync the
     /// directory.
     pub fn finish(mut self) -> Result<BlobFileProperties> {

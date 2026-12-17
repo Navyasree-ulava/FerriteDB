@@ -330,6 +330,8 @@ impl VersionSet {
         // the same edit, so the MANIFEST never keeps a file nothing can read.
         let unreferenced = next.unreferenced_blob_files();
         if !unreferenced.is_empty() {
+            // Garbage counted in a file that goes away needs no record.
+            edit.blob_garbage.retain(|(n, _)| !unreferenced.contains(n));
             edit.deleted_blob_files.extend(unreferenced);
             next = self.current.apply(&edit)?;
         }

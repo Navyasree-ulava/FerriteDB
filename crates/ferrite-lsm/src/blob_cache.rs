@@ -73,9 +73,20 @@ impl BlobCache {
                     pointer.file_number
                 ))
             })?;
-        let file_size = blob.meta.file_size;
+        self.read_pointer(&pointer, blob.meta.file_size, user_key)
+    }
+
+    /// Like [`BlobCache::read`], for a decoded pointer into a blob file whose
+    /// recorded size is `file_size`. The caller must hold a version that
+    /// lists the file.
+    pub(crate) fn read_pointer(
+        &self,
+        pointer: &BlobPointer,
+        file_size: u64,
+        user_key: &[u8],
+    ) -> Result<Vec<u8>> {
         let file = self.open(pointer.file_number, file_size)?;
-        blob_file::read_value(file.as_ref(), file_size, &pointer, user_key)
+        blob_file::read_value(file.as_ref(), file_size, pointer, user_key)
     }
 
     /// Returns the open file `number`, opening and checking it if necessary.

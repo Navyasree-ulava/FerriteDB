@@ -3,9 +3,9 @@
 //! transactions, carried through compaction, and recovered after crashes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ferrite_core::fs::{
     CrashMode, FileLock, FileSystem, MemFs, RandomAccessFile, SequentialFile, WritableFile,
@@ -557,6 +557,9 @@ impl Power {
 struct FaultFs {
     inner: Arc<MemFs>,
     power: Arc<Power>,
+    /// Paths whose removal fails, like a file another process holds open
+    /// without sharing delete access on Windows.
+    stuck: Mutex<BTreeSet<PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -613,6 +616,11 @@ impl FileSystem for FaultFs {
     }
     fn remove_file(&self, path: &Path) -> Result<()> {
         self.power.check()?;
+        if self.stuck.lock().unwrap().contains(path) {
+            return Err(Error::from(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )));
+        }
         self.inner.remove_file(path)
     }
     fn sync_dir(&self, path: &Path) -> Result<()> {
@@ -634,12 +642,13 @@ fn crash_value(i: u32) -> Vec<u8> {
     vec![i as u8; 64 + i as usize]
 }
 
-/// Writes one separated value per step, synced, with explicit flushes;
-/// returns how many writes were acknowledged and how many were attempted.
-fn crash_workload(fs: Arc<FaultFs>) -> (u32, u32) {
+/// Writes one separated value per step, synced, with explicit flushes, each
+/// followed by the compactions it triggers. Returns how many writes were
+/// acknowledged, how many were attempted, and the blob bytes relocated.
+fn crash_workload(fs: Arc<FaultFs>, opts: &Options) -> (u32, u32, u64) {
     let (mut durable, mut attempted) = (0, 0);
-    let Ok(db) = Db::open_with_fs(fs as Arc<dyn FileSystem>, DIR, opts(Some(16))) else {
-        return (0, 0);
+    let Ok(db) = Db::open_with_fs(fs as Arc<dyn FileSystem>, DIR, opts.clone()) else {
+        return (0, 0, 0);
     };
     for i in 0..STEPS {
         attempted = i + 1;
@@ -649,27 +658,31 @@ fn crash_workload(fs: Arc<FaultFs>) -> (u32, u32) {
             break;
         }
         durable = i + 1;
-        if i % 6 == 5 && db.flush().is_err() {
+        if i % 6 == 5 && (db.flush().is_err() || db.wait_for_compactions().is_err()) {
             break;
         }
     }
-    (durable, attempted)
+    (durable, attempted, db.stats().blob_bytes_relocated)
 }
 
-/// A crash at any sync point, including between a flush's blob sync, table
-/// sync, directory sync and MANIFEST record, loses no acknowledged write,
-/// leaves no pointer to a missing value, and leaves no orphan blob file.
-#[test]
-fn crashes_at_every_sync_point_lose_nothing_and_leave_no_orphans() {
+/// Runs [`crash_workload`] with power lost at every sync point and checks
+/// what a reopen finds. Returns the blob bytes the uninterrupted run
+/// relocated.
+fn crash_at_every_sync_point(opts: &Options) -> u64 {
+    let fault_fs = |inner: Arc<MemFs>, syncs: usize| {
+        Arc::new(FaultFs {
+            inner,
+            power: Arc::new(Power {
+                syncs_left: AtomicUsize::new(syncs),
+                syncs_seen: AtomicUsize::new(0),
+            }),
+            stuck: Mutex::default(),
+        })
+    };
     let probe = Arc::new(MemFs::new());
-    let fs = Arc::new(FaultFs {
-        inner: probe.clone(),
-        power: Arc::new(Power {
-            syncs_left: AtomicUsize::new(usize::MAX),
-            syncs_seen: AtomicUsize::new(0),
-        }),
-    });
-    assert_eq!(crash_workload(fs.clone()), (STEPS, STEPS));
+    let fs = fault_fs(probe.clone(), usize::MAX);
+    let (durable, attempted, relocated) = crash_workload(fs.clone(), opts);
+    assert_eq!((durable, attempted), (STEPS, STEPS));
     let total = fs.power.syncs_seen.load(Ordering::SeqCst);
     let probe: Arc<dyn FileSystem> = probe;
     assert!(!blob_files_on_disk(probe.as_ref()).is_empty());
@@ -677,17 +690,11 @@ fn crashes_at_every_sync_point_lose_nothing_and_leave_no_orphans() {
     for mode in [CrashMode::DropUnsynced, CrashMode::TornTail { seed: 7 }] {
         for point in 0..total + 2 {
             let mem = Arc::new(MemFs::new());
-            let fault = Arc::new(FaultFs {
-                inner: mem.clone(),
-                power: Arc::new(Power {
-                    syncs_left: AtomicUsize::new(point.saturating_add(1)),
-                    syncs_seen: AtomicUsize::new(0),
-                }),
-            });
-            let (durable, attempted) = crash_workload(fault);
+            let (durable, attempted, _) =
+                crash_workload(fault_fs(mem.clone(), point.saturating_add(1)), opts);
             mem.crash(mode);
             let fs: Arc<dyn FileSystem> = mem;
-            let db = open(&fs, opts(Some(16)));
+            let db = open(&fs, opts.clone());
             let mut recovered = 0;
             for i in 0..STEPS {
                 match db.get(crash_key(i)) {
@@ -706,6 +713,10 @@ fn crashes_at_every_sync_point_lose_nothing_and_leave_no_orphans() {
                 recovered as usize + usize::from(recovered > 0)
             );
             check_refs(&db);
+            // Compactions that the reopen starts may make files obsolete;
+            // let them finish and clean up.
+            db.wait_for_compactions().unwrap();
+            db.inner.remove_obsolete_files().unwrap();
             assert_eq!(
                 blob_files_on_disk(fs.as_ref()),
                 live_blob_files(&db),
@@ -713,4 +724,333 @@ fn crashes_at_every_sync_point_lose_nothing_and_leave_no_orphans() {
             );
         }
     }
+    relocated
+}
+
+/// A crash at any sync point, including between a flush's blob sync, table
+/// sync, directory sync and MANIFEST record, loses no acknowledged write,
+/// leaves no pointer to a missing value, and leaves no orphan blob file.
+#[test]
+fn crashes_at_every_sync_point_lose_nothing_and_leave_no_orphans() {
+    let gc_off = Options {
+        blob_gc_age_cutoff: 0.0,
+        blob_gc_force_threshold: 1.0,
+        ..opts(Some(16))
+    };
+    assert_eq!(crash_at_every_sync_point(&gc_off), 0);
+}
+
+/// The same for compactions that relocate values: a crash with the new blob
+/// file written but unsynced, synced but not yet named by the MANIFEST, or
+/// named but with the old files not yet deleted.
+#[test]
+fn crashes_during_blob_garbage_collection_lose_nothing_and_leave_no_orphans() {
+    let gc = Options {
+        blob_gc_age_cutoff: 1.0,
+        blob_gc_force_threshold: 0.2,
+        ..opts(Some(16))
+    };
+    assert!(crash_at_every_sync_point(&gc) > 0, "the workload relocates");
+}
+
+// ---- Garbage collection ----
+
+/// Garbage accounting is exact while nothing has failed: each blob record is
+/// named by exactly one table entry until it becomes garbage, so every live
+/// blob file's records are either referenced or counted as garbage.
+fn check_garbage(db: &Db) {
+    use crate::blob_file::{FOOTER_SIZE, HEADER_SIZE};
+    let (version, _) = db.inner.current_version();
+    let mut referenced: BTreeMap<u64, u64> = BTreeMap::new();
+    for f in version.files.iter().flatten() {
+        let mut it = db.inner.tables.get(f.number).unwrap().iter();
+        it.seek_to_first();
+        while it.valid() {
+            if ParsedInternalKey::parse(it.key()).unwrap().kind == ValueKind::BlobIndex {
+                let p = BlobPointer::decode(it.value()).unwrap();
+                *referenced.entry(p.file_number).or_default() += p.size;
+            }
+            it.next();
+        }
+        it.status().unwrap();
+    }
+    for (n, b) in &version.blob_files {
+        assert_eq!(
+            referenced.get(n).copied().unwrap_or(0) + b.garbage_bytes,
+            b.meta.file_size - HEADER_SIZE - FOOTER_SIZE,
+            "blob file {n}"
+        );
+    }
+    let stats = db.stats();
+    assert_eq!(
+        stats.blob_garbage_bytes,
+        version
+            .blob_files
+            .values()
+            .map(|b| b.garbage_bytes)
+            .sum::<u64>()
+    );
+}
+
+/// Overwrites two of every three keys per generation, flushing and
+/// compacting after each.
+fn overwrite_generations(db: &Db, model: &mut Model, generations: std::ops::Range<u8>) {
+    for generation in generations {
+        for i in 0..120u32 {
+            if (i + u32::from(generation)) % 3 == 0 {
+                continue;
+            }
+            let v = vec![generation; 30 + (i % 20) as usize];
+            db.put(i.to_be_bytes(), &v).unwrap();
+            model.insert(i.to_be_bytes().to_vec(), v);
+        }
+        db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
+        check_refs(db);
+        check_garbage(db);
+    }
+}
+
+#[test]
+fn compactions_relocate_values_out_of_the_oldest_blob_files() {
+    for cutoff in [0.0, 1.0] {
+        let fs: Arc<dyn FileSystem> = Arc::new(MemFs::new());
+        let gc = Options {
+            blob_gc_age_cutoff: cutoff,
+            blob_gc_force_threshold: 1.0,
+            ..opts(Some(8))
+        };
+        let db = open(&fs, gc.clone());
+        let mut model = Model::new();
+        overwrite_generations(&db, &mut model, 0..6);
+        assert_eq!(scan_all(&db).unwrap(), model);
+        let stats = db.stats();
+        assert!(stats.blob_garbage_bytes > 0 || cutoff > 0.0, "{stats:?}");
+        assert_eq!(stats.blob_bytes_relocated > 0, cutoff > 0.0, "{stats:?}");
+        assert_eq!(stats.blob_gc_compactions, 0);
+        db.inner.remove_obsolete_files().unwrap();
+        assert_eq!(blob_files_on_disk(fs.as_ref()), live_blob_files(&db));
+        drop(db);
+
+        // The estimates survive a reopen (the MANIFEST snapshot).
+        let db = open(&fs, gc);
+        check_garbage(&db);
+        assert_eq!(scan_all(&db).unwrap(), model);
+        for (k, v) in &model {
+            assert_eq!(db.get(k).unwrap().as_ref(), Some(v));
+        }
+    }
+}
+
+/// A relocated value that is now below the threshold goes back into its
+/// table instead of into a new blob file.
+#[test]
+fn relocation_inlines_values_below_a_raised_threshold() {
+    let fs: Arc<dyn FileSystem> = Arc::new(MemFs::new());
+    let db = open(&fs, opts(Some(8)));
+    let mut model = Model::new();
+    overwrite_generations(&db, &mut model, 0..3);
+    let before = live_blob_files(&db);
+    assert!(!before.is_empty());
+    drop(db);
+
+    let raised = Options {
+        blob_gc_age_cutoff: 1.0,
+        ..opts(Some(1000))
+    };
+    let db = open(&fs, raised);
+    overwrite_generations(&db, &mut model, 3..5);
+    assert!(db.stats().blob_bytes_relocated > 0);
+    assert!(
+        live_blob_files(&db).is_subset(&before),
+        "no blob file was written"
+    );
+    assert_eq!(scan_all(&db).unwrap(), model);
+}
+
+/// Options for the forced-collection tests: one L1 file, and no level ever
+/// over its limit, so only L0 and forced compactions run.
+fn forced_opts(force: f64) -> Options {
+    Options {
+        write_buffer_size: 1 << 20,
+        level0_file_compaction_trigger: 2,
+        max_bytes_for_level_base: 1 << 30,
+        target_file_size: 1 << 20,
+        blob_value_threshold: Some(8),
+        blob_gc_age_cutoff: 0.0,
+        blob_gc_force_threshold: force,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn garbage_past_the_threshold_forces_a_compaction() {
+    for force in [1.0, 0.5] {
+        let fs: Arc<dyn FileSystem> = Arc::new(MemFs::new());
+        let db = open(&fs, forced_opts(force));
+        let mut model = Model::new();
+        let mut first = None;
+        for (generation, keys) in [(1u8, 0..100u32), (2, 0..60)] {
+            for i in keys {
+                let v = vec![generation; 50];
+                db.put(i.to_be_bytes(), &v).unwrap();
+                model.insert(i.to_be_bytes().to_vec(), v);
+            }
+            db.flush().unwrap();
+            db.wait_for_compactions().unwrap();
+            first = first.or_else(|| live_blob_files(&db).first().copied());
+        }
+        // The first blob file is 60% garbage: the L0 compaction dropped the
+        // overwritten pointers but kept 40 others in L1.
+        let first = first.unwrap();
+        check_refs(&db);
+        check_garbage(&db);
+        let stats = db.stats();
+        if force == 1.0 {
+            assert_eq!(stats.blob_gc_compactions, 0);
+            assert_eq!(stats.levels[1].files, 1);
+            let (version, _) = db.inner.current_version();
+            let b = &version.blob_files[&first];
+            assert!(b.garbage_bytes * 10 > b.meta.file_size * 5, "{b:?}");
+        } else {
+            assert_eq!(stats.blob_gc_compactions, 1, "and then it stops");
+            assert_eq!((stats.levels[1].files, stats.levels[2].files), (0, 1));
+            assert!(!live_blob_files(&db).contains(&first));
+            assert!(!blob_files_on_disk(fs.as_ref()).contains(&first));
+            assert_eq!(stats.blob_bytes_relocated, 40 * (13 + 4 + 50));
+        }
+        assert_eq!(scan_all(&db).unwrap(), model);
+    }
+}
+
+/// A snapshot and an iterator taken before a compaction relocates every
+/// value keep reading the old values: the snapshot through the relocated
+/// copies, the iterator through the old files, which its version keeps on
+/// disk until it is dropped.
+#[test]
+fn readers_see_the_same_values_through_relocation() {
+    let fs: Arc<dyn FileSystem> = Arc::new(MemFs::new());
+    let gc = Options {
+        blob_gc_age_cutoff: 1.0,
+        ..forced_opts(1.0)
+    };
+    let db = open(&fs, gc);
+    let write = |generation: u8| {
+        for i in 0..100u32 {
+            db.put(i.to_be_bytes(), vec![generation; 40]).unwrap();
+        }
+        db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
+    };
+    write(1);
+    let old = live_blob_files(&db);
+    let snap = db.snapshot();
+    let mut iter = db.scan::<&[u8]>(..).unwrap();
+    assert_eq!(iter.next().unwrap().unwrap().1, vec![1; 40]);
+
+    write(2);
+    assert!(db.stats().blob_bytes_relocated > 0);
+    db.inner.remove_obsolete_files().unwrap();
+    assert!(old.is_disjoint(&live_blob_files(&db)), "relocated away");
+    assert!(
+        old.is_subset(&blob_files_on_disk(fs.as_ref())),
+        "the iterator's"
+    );
+    let rest: Vec<_> = iter.by_ref().collect::<Result<_>>().unwrap();
+    assert_eq!(rest.len(), 99);
+    assert!(rest.iter().all(|(_, v)| v == &vec![1; 40]));
+    drop(iter);
+
+    db.inner.remove_obsolete_files().unwrap();
+    assert!(old.is_disjoint(&blob_files_on_disk(fs.as_ref())));
+    assert!(old.iter().all(|b| !db.inner.blobs.cached().contains(b)));
+    // The snapshot's versions now live only in the relocated copies.
+    for i in 0..100u32 {
+        assert_eq!(snap.get(i.to_be_bytes()).unwrap(), Some(vec![1; 40]));
+        assert_eq!(db.get(i.to_be_bytes()).unwrap(), Some(vec![2; 40]));
+    }
+    check_refs(&db);
+    check_garbage(&db);
+}
+
+/// One file that cannot be deleted does not keep the others.
+#[test]
+fn cleanup_keeps_going_past_a_file_it_cannot_delete() {
+    let mem = Arc::new(MemFs::new());
+    let fs = Arc::new(FaultFs {
+        inner: mem.clone(),
+        power: Arc::new(Power {
+            syncs_left: AtomicUsize::new(usize::MAX),
+            syncs_seen: AtomicUsize::new(0),
+        }),
+        stuck: Mutex::default(),
+    });
+    let db = Db::open_with_fs(fs.clone() as Arc<dyn FileSystem>, DIR, opts(Some(8))).unwrap();
+    let names = ["000901.blob", "000902.sst", "000903.blob"];
+    for name in names {
+        mem.create(&Path::new(DIR).join(name)).unwrap();
+    }
+    fs.stuck
+        .lock()
+        .unwrap()
+        .insert(Path::new(DIR).join(names[0]));
+    let err = db
+        .inner
+        .delete_files(names.iter().map(|n| n.to_string()).collect())
+        .unwrap_err();
+    assert_eq!(err.io_kind(), Some(std::io::ErrorKind::PermissionDenied));
+    let on_disk = mem.list_dir(Path::new(DIR)).unwrap();
+    assert!(on_disk.contains(&names[0].to_string()));
+    assert!(!on_disk.contains(&names[1].to_string()));
+    assert!(!on_disk.contains(&names[2].to_string()));
+
+    // A later cleanup gets it.
+    fs.stuck.lock().unwrap().clear();
+    db.inner.remove_obsolete_files().unwrap();
+    assert!(
+        !mem.list_dir(Path::new(DIR))
+            .unwrap()
+            .contains(&names[0].to_string())
+    );
+}
+
+/// On the real file system, a blob file that garbage collection makes
+/// obsolete is deleted even while a handle to it is open.
+#[test]
+fn obsolete_blob_files_are_deleted_while_open_on_the_real_file_system() {
+    use ferrite_core::fs::StdFs;
+    let dir = std::env::temp_dir().join(format!("ferrite-blob-gc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gc = Options {
+        blob_gc_age_cutoff: 1.0,
+        ..forced_opts(1.0)
+    };
+    let db = Db::open(&dir, gc).unwrap();
+    for i in 0..100u32 {
+        db.put(i.to_be_bytes(), vec![1; 40]).unwrap();
+    }
+    db.flush().unwrap();
+    let first = *live_blob_files(&db).first().unwrap();
+    let path = dir.join(FileKind::Blob(first).file_name());
+    let handle = StdFs.open_random_access(&path).unwrap();
+    for i in 0..50u32 {
+        db.put(i.to_be_bytes(), vec![2; 40]).unwrap();
+    }
+    db.flush().unwrap();
+    db.wait_for_compactions().unwrap();
+    assert!(!live_blob_files(&db).contains(&first));
+    db.inner.remove_obsolete_files().unwrap();
+    let mut header = [0u8; 8];
+    handle.read_exact_at(&mut header, 0).unwrap();
+    assert_eq!(&header, b"FERBLOB1", "the open handle still reads");
+    drop(handle);
+    // With older NTFS semantics the name lingers until the handle closes.
+    db.inner.remove_obsolete_files().unwrap();
+    assert!(!path.exists());
+    for i in 0..100u32 {
+        let want = if i < 50 { 2 } else { 1 };
+        assert_eq!(db.get(i.to_be_bytes()).unwrap(), Some(vec![want; 40]));
+    }
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

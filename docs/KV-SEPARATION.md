@@ -262,6 +262,27 @@ the engine does not have yet. Reads stay correct in every case.
    garbage estimates, forced pick), `db.rs` (`delete_files` keeps going,
    evicts from `BlobCache`), `version_set.rs`, `stats.rs`; GC crash and
    concurrency tests. **Opus.**
+   As built: garbage is counted in record bytes (`BlobPointer::size`) for
+   pointers a merge drops and for values it relocates, and the ratio is
+   garbage over `file_size`. While nothing fails the accounting is exact,
+   and the tests check that referenced + garbage = record bytes for every
+   live file. The age cutoff rounds down (0.25 of 3 files is none, as in
+   RocksDB). A forced pick runs only when no level is over its limit. Its
+   candidates are the age-cutoff files, or at least the oldest one, taken
+   oldest first; a candidate referenced only from the bottom level is
+   skipped. It compacts one table, the shallowest that references the
+   file (at L0, all of L0), always relocates that file's values, and is
+   never a trivial move. So each forced compaction removes references from
+   above the bottom level, and picking stops. Size-picked trivial moves
+   still keep their pointers. A relocated value below the *current*
+   threshold goes back inline. With the option off, nothing is relocated
+   and nothing is forced; step 5 decides what happens then.
+   `log_and_apply` drops garbage records for files that it deletes in the
+   same edit. `delete_files` tries every file and returns the first error.
+   New stats: `blob_garbage_bytes`, `blob_bytes_relocated` and
+   `blob_gc_compactions`. `blob_bytes_written` now includes GC output.
+   Options `blob_gc_age_cutoff` (0.25) and `blob_gc_force_threshold`
+   (0.5; 1 turns forcing off) are validated to `0..=1`.
 5. **Turning the option off and public API**: `compaction.rs` (inline when
    off), `version_set.rs` (clear the feature bit), `ferritedb/src/lib.rs`,
    `ferritedb/tests/kill.rs`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`.

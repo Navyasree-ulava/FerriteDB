@@ -72,8 +72,16 @@ pub struct Stats {
     pub blob_files: usize,
     /// Bytes in those files, garbage included.
     pub blob_bytes: u64,
-    /// Blob file bytes written by flushes.
+    /// Estimated bytes of `blob_bytes` that no table references any more.
+    pub blob_garbage_bytes: u64,
+    /// Blob file bytes written by flushes and by garbage collection.
     pub blob_bytes_written: u64,
+    /// Blob record bytes that compactions read back to rewrite them into
+    /// new blob files (or into tables, if now below the threshold).
+    pub blob_bytes_relocated: u64,
+    /// Compactions picked only to collect blob garbage
+    /// (`Options::blob_gc_force_threshold`).
+    pub blob_gc_compactions: u64,
     /// Values that point lookups read from blob files. Scans are not
     /// counted.
     pub blob_reads: u64,
@@ -134,6 +142,8 @@ pub(crate) struct Counters {
     pub(crate) follower_wait_nanos: AtomicU64,
     pub(crate) leader_latch_wait_nanos: AtomicU64,
     pub(crate) blob_bytes_written: AtomicU64,
+    pub(crate) blob_bytes_relocated: AtomicU64,
+    pub(crate) blob_gc_compactions: AtomicU64,
     pub(crate) blob_reads: AtomicU64,
 }
 
@@ -175,7 +185,10 @@ impl Counters {
             oldest_snapshot: snapshots.1,
             blob_files: version.blob_files.len(),
             blob_bytes: version.blob_files.values().map(|b| b.meta.file_size).sum(),
+            blob_garbage_bytes: version.blob_files.values().map(|b| b.garbage_bytes).sum(),
             blob_bytes_written: load(&self.blob_bytes_written),
+            blob_bytes_relocated: load(&self.blob_bytes_relocated),
+            blob_gc_compactions: load(&self.blob_gc_compactions),
             blob_reads: load(&self.blob_reads),
         }
     }

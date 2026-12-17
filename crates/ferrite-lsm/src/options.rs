@@ -104,6 +104,21 @@ pub struct Options {
     /// blob support refuse to open a database once it holds any. `Some(0)` is
     /// rejected.
     pub blob_value_threshold: Option<usize>,
+    /// Blob garbage collection: every compaction rewrites the values it
+    /// keeps that live in the oldest this fraction of blob files (rounded
+    /// down) into a new blob file, so that the old files can be deleted.
+    /// 0 turns relocation off except for forced compactions; 1 rewrites
+    /// every separated value a compaction touches. Must be within `0..=1`.
+    /// Only applies while `blob_value_threshold` is `Some`.
+    pub blob_gc_age_cutoff: f64,
+    /// Blob garbage collection: once the estimated garbage of one of the
+    /// oldest blob files (those within `blob_gc_age_cutoff`, and at least
+    /// the oldest one) exceeds this fraction of its size, the tables above
+    /// the bottom level that reference it are compacted even if no level is
+    /// over its limit, rewriting its values. Must be within `0..=1`; 1 turns
+    /// forced compactions off. Only applies while `blob_value_threshold` is
+    /// `Some`.
+    pub blob_gc_force_threshold: f64,
 }
 
 impl Options {
@@ -125,6 +140,17 @@ impl Options {
             return Err(ferrite_core::Error::invalid_argument(
                 "blob_value_threshold must be at least 1 byte",
             ));
+        }
+        for (name, ratio) in [
+            ("blob_gc_age_cutoff", self.blob_gc_age_cutoff),
+            ("blob_gc_force_threshold", self.blob_gc_force_threshold),
+        ] {
+            // Also rejects NaN.
+            if !(0.0..=1.0).contains(&ratio) {
+                return Err(ferrite_core::Error::invalid_argument(format!(
+                    "{name} must be within 0..=1, not {ratio}"
+                )));
+            }
         }
         Ok(())
     }
@@ -152,6 +178,8 @@ impl Default for Options {
             wal_recovery_mode: RecoveryMode::default(),
             concurrent_memtable_writes: true,
             blob_value_threshold: None,
+            blob_gc_age_cutoff: 0.25,
+            blob_gc_force_threshold: 0.5,
         }
     }
 }

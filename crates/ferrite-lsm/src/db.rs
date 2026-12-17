@@ -1428,8 +1428,7 @@ impl DbInner {
         let into = &self.counters.levels[c.level + 1];
         let result = if c.is_trivial_move() {
             add(&into.trivial_moves, 1);
-            st.versions
-                .log_and_apply(c.edit(vec![(*c.inputs[0]).clone()]))
+            st.versions.log_and_apply(c.trivial_move_edit())
         } else {
             drop(st);
             let mut allocated = Vec::new();
@@ -1450,6 +1449,7 @@ impl DbInner {
                     opts: &self.opts,
                     new_file_number: &mut new_file_number,
                     stop: &stop,
+                    blobs: &self.blobs,
                 }
                 .merge(&c, &self.tables)
             };
@@ -1463,9 +1463,17 @@ impl DbInner {
                 }
                 add(
                     &into.bytes_written,
-                    outputs.iter().map(|f| f.file_size).sum(),
+                    outputs.tables.iter().map(|f| f.file_size).sum(),
                 );
-                st.versions.log_and_apply(c.edit(outputs))
+                let blob_bytes = outputs.blobs.iter().map(|b| b.file_size).sum();
+                let relocated = outputs.relocated_bytes;
+                st.versions.log_and_apply(c.edit(outputs))?;
+                add(&self.counters.blob_bytes_written, blob_bytes);
+                add(&self.counters.blob_bytes_relocated, relocated);
+                if c.forced_blob_gc {
+                    add(&self.counters.blob_gc_compactions, 1);
+                }
+                Ok(())
             });
             for n in allocated {
                 st.pending_outputs.remove(&n);
@@ -1512,8 +1520,13 @@ impl DbInner {
             .collect())
     }
 
-    /// Deletes `names`; another cleanup may have deleted some already.
-    fn delete_files(&self, names: Vec<String>) -> Result<()> {
+    /// Deletes `names`; another cleanup may have deleted some already. A
+    /// file that cannot be deleted (on Windows, for example, one that another
+    /// process holds open without sharing delete access) does not stop the
+    /// others; the first such error is returned once all were tried, and the
+    /// file is tried again by a later cleanup.
+    pub(crate) fn delete_files(&self, names: Vec<String>) -> Result<()> {
+        let mut first_error = None;
         for name in names {
             match FileKind::parse(&name) {
                 Some(FileKind::Table(n)) => self.tables.evict(n),
@@ -1521,11 +1534,13 @@ impl DbInner {
                 _ => {}
             }
             match self.fs.remove_file(&self.dir.join(&name)) {
-                Err(e) if e.io_kind() != Some(std::io::ErrorKind::NotFound) => return Err(e),
+                Err(e) if e.io_kind() != Some(std::io::ErrorKind::NotFound) => {
+                    first_error.get_or_insert(e);
+                }
                 _ => {}
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Lists obsolete files under `state`, then deletes them without it.
@@ -1970,7 +1985,7 @@ impl Flushed {
 
 /// Whether a flush moves `value` into a blob file. Values whose length does
 /// not fit the blob format's `u32` stay inline.
-fn separates(opts: &Options, key: &[u8], value: &[u8]) -> bool {
+pub(crate) fn separates(opts: &Options, key: &[u8], value: &[u8]) -> bool {
     opts.blob_value_threshold
         .is_some_and(|t| value.len() >= t && u32::try_from(value.len()).is_ok())
         && u32::try_from(key.len()).is_ok()
