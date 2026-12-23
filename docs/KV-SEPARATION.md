@@ -14,7 +14,7 @@ must refuse to open; it must work on Windows and Linux.
 
 ```rust
 pub blob_value_threshold: Option<usize>, // None = off (default); Some(n): values >= n bytes
-pub blob_gc_age_cutoff: f64,             // 0.25: relocate values in the oldest 25% of blob files
+pub blob_gc_age_cutoff: f64,             // 0.1: relocate values in the oldest 10% of blob files
 pub blob_gc_force_threshold: f64,        // 0.5: force compaction of the oldest blob file past this garbage ratio
 ```
 
@@ -283,7 +283,7 @@ that takes no writes does not drain at all. Reads stay correct in every case.
    same edit. `delete_files` tries every file and returns the first error.
    New stats: `blob_garbage_bytes`, `blob_bytes_relocated` and
    `blob_gc_compactions`. `blob_bytes_written` now includes GC output.
-   Options `blob_gc_age_cutoff` (0.25) and `blob_gc_force_threshold`
+   Options `blob_gc_age_cutoff` (0.1, measured: see bench-results) and `blob_gc_force_threshold`
    (0.5; 1 turns forcing off) are validated to `0..=1`.
 5. **Turning the option off and public API**: `compaction.rs` (inline when
    off), `version_set.rs` (clear the feature bit), `ferritedb/src/lib.rs`,

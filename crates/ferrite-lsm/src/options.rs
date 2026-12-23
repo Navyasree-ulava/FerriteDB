@@ -116,6 +116,11 @@ pub struct Options {
     /// down) into a new blob file, so that the old files can be deleted.
     /// 0 turns relocation off except for forced compactions; 1 rewrites
     /// every separated value a compaction touches. Must be within `0..=1`.
+    /// The default is 0.1. On 2 GB of overwritten 16 KiB values, 0.25
+    /// relocated 3.4 GB and was 18% slower than not separating at all, 0.1
+    /// was 22% faster, and 0 was 2.2 times faster but kept 27% more disk (see
+    /// `bench-results/2026-12-23-windows-nvme-blob-gc-cutoff.md`): lower
+    /// trades disk space for speed.
     /// Only applies while `blob_value_threshold` is `Some`; with `None`,
     /// every value a compaction reads goes back inline.
     pub blob_gc_age_cutoff: f64,
@@ -186,7 +191,7 @@ impl Default for Options {
             wal_recovery_mode: RecoveryMode::default(),
             concurrent_memtable_writes: true,
             blob_value_threshold: None,
-            blob_gc_age_cutoff: 0.25,
+            blob_gc_age_cutoff: 0.1,
             blob_gc_force_threshold: 0.5,
         }
     }

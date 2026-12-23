@@ -22,5 +22,7 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   64 KiB values on 256 MB of data (not publishable).
 * [2026-12-23, Windows, NVMe](2026-12-23-windows-nvme-large-values-2gb.md): blob storage off against on at 2 GB with
   16 KiB values (not publishable).
+* [2026-12-23, Windows, NVMe](2026-12-23-windows-nvme-blob-gc-cutoff.md): blob garbage collection cutoff 0.25, 0.1
+  and 0 on overwrites (not publishable).
 
 `python bench/summarize.py FILE.jsonl` prints the tables.
