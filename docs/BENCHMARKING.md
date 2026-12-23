@@ -127,6 +127,9 @@ diagnosing or tuning runs. It is an error with any other engine.
 | `block_cache_bytes` | bytes; `0` disables the cache |
 | `write_buffer_size` | bytes, greater than 0 |
 | `compression` | `none` or `lz4` |
+| `blob_value_threshold` | bytes, greater than 0; values at least this long go to blob files (default: off) |
+| `blob_gc_age_cutoff` | fraction `0..=1` of the oldest blob files collected |
+| `blob_gc_force_threshold` | fraction `0..=1`; garbage ratio that forces a collection |
 
 The overrides are recorded in the report as `ferrite_opts` (absent when there
 are none). `bench/summarize.py` gives each combination of `--txn`, `--settle`
@@ -173,6 +176,32 @@ be labeled as such.
 * **Correctness check:** `reads_found` must equal `reads_total` for workloads
   that only read preloaded keys. Otherwise the run is invalid.
 
+### Large values (key-value separation)
+
+`bench/run-blobs.sh OUT.jsonl` runs the A/B for blob storage, one process per
+run, interleaved over `REPS` (default 5) repetitions with the configuration
+order rotating each repetition. Value sizes 100 B, 1 KiB, 4 KiB, 16 KiB and
+64 KiB; workloads `fillrandom`, `overwrite`, `readrandom` and `scan` (the last
+three with `--settle`); the dataset is about `DATA_MB` (256) of logical data
+per run. Configurations: blobs off, `blob_value_threshold=512`, and at 100 B
+also a threshold of 32, which is expected to lose. `WITH_ROCKSDB=1` adds
+RocksDB with and without BlobDB (`--rocksdb-opt enable_blob_files=true
+--rocksdb-opt min_blob_size=512`, blob GC on; needs `--features rocksdb`).
+The script is only a runner: run it on AC power, with nothing else running,
+and publish the whole table, **including every workload where blobs lose**
+(expected: `scan`, cold `readrandom`, 100 B values, and disk usage under
+`overwrite` while garbage waits for collection).
+
+`python bench/summarize.py --paired OUT.jsonl` prints, per configuration, the
+median of the per-repetition ratios against the same engine without options
+(throughput, p99, disk, space amplification, write amplification, peak RSS)
+plus the blob garbage left at the end. Without `--paired` the report tables
+have one column per configuration. Disk usage is read after the final flush
+and does not wait for compactions, so it includes garbage not yet collected.
+Space amplification is disk bytes per logical byte (`keys` x (key + value)),
+which overstates it for `fillrandom` because repeated keys leave less live
+data. Linux numbers are still owed before publishing.
+
 ### Engine statistics
 
 From schema 3, FerriteDB reports carry `engine_stats`, for diagnosing a result;
@@ -191,6 +220,13 @@ members inserted into the memtable in parallel), `follower_wait_nanos` (time
 followers were blocked waiting for their leader, summed over threads) and
 `leader_latch_wait_nanos` (time leaders waited for their followers' inserts).
 Reports written before these counters existed do not have them.
+
+The blob counters are `blob_files`, `blob_bytes` and `blob_garbage_bytes`
+(gauges: the value when the timed phase ended; garbage is an estimate and lags
+behind collection) and `blob_bytes_written` and `blob_bytes_relocated`
+(differences over the timed phase: blob bytes written by flushes and garbage
+collection, and blob bytes compactions read back to rewrite). All are zero
+without `blob_value_threshold` and absent in older reports.
 
 Background flushes and compactions, including ones the preload triggered, run
 during the timed phase and are counted. A compaction or stall is added when its

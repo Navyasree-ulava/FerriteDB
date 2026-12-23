@@ -79,9 +79,17 @@ struct Cli {
     settle: bool,
 
     /// Override a FerriteDB option, as key=value (repeatable). Keys:
-    /// concurrent_memtable_writes, block_cache_bytes, write_buffer_size.
+    /// concurrent_memtable_writes, block_cache_bytes, write_buffer_size,
+    /// compression, blob_value_threshold, blob_gc_age_cutoff,
+    /// blob_gc_force_threshold.
     #[arg(long = "ferrite-opt", value_name = "KEY=VALUE")]
     ferrite_opts: Vec<String>,
+
+    /// Override a RocksDB option, as key=value (repeatable; rocksdb engine
+    /// only). Keys: enable_blob_files, min_blob_size, enable_blob_gc,
+    /// blob_gc_age_cutoff.
+    #[arg(long = "rocksdb-opt", value_name = "KEY=VALUE")]
+    rocksdb_opts: Vec<String>,
 
     /// Maximum keys per scan.
     #[arg(long, default_value_t = 100)]
@@ -131,6 +139,7 @@ fn main() -> BenchResult<()> {
         txn: cli.txn,
         settle: cli.settle,
         ferrite_opts: engines::parse_ferrite_opts(&cli.ferrite_opts)?,
+        rocksdb_opts: engines::parse_rocksdb_opts(&cli.rocksdb_opts)?,
         data_root: cli.data_dir,
         keep_data: cli.keep_data,
     };
