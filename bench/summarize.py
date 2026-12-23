@@ -22,14 +22,15 @@ import sys
 from collections import defaultdict
 
 
-def label(r):
-    """Column name: the engine plus every flag that makes runs incomparable."""
+def label(r, with_opts=True):
+    """Column name: the engine plus every flag that makes runs incomparable.
+    Without the engine options it names the baseline a run is paired with."""
     name = r["engine"]
     if r.get("txn"):
         name += " (txn)"
     if r.get("settle"):
         name += " (settle)"
-    for field in ("ferrite_opts", "rocksdb_opts"):
+    for field in ("ferrite_opts", "rocksdb_opts") if with_opts else ():
         opts = r.get(field)
         if opts:
             name += " (" + ", ".join(f"{k}={v}" for k, v in sorted(opts.items())) + ")"
@@ -78,7 +79,7 @@ def paired(path):
     for (group, name), rs in sorted(
         runs.items(), key=lambda kv: (kv[0][0][0], kv[0][0][4] or 0, kv[0][1])
     ):
-        base_name = name.split(" (")[0]
+        base_name = label(rs[0], with_opts=False)
         if name == base_name or (group, base_name) not in runs:
             continue  # the baseline itself, or nothing to compare against
         base = runs[group, base_name]

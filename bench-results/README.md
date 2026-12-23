@@ -18,5 +18,7 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   write groups, before and after (not publishable).
 * [2026-12-23, Windows, NVMe, on battery](2026-12-23-windows-nvme-phase5-ab.md): Phase 5, hardware CRC32C,
   spinning waits and allocation trims, each against `main` (not publishable).
+* [2026-12-23, Windows, NVMe](2026-12-23-windows-nvme-large-values.md): blob storage off against on for 100 B to
+  64 KiB values on 256 MB of data (not publishable).
 
 `python bench/summarize.py FILE.jsonl` prints the tables.
