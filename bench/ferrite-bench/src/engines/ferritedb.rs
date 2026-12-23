@@ -86,10 +86,29 @@ fn set_option(options: &mut Options, key: &str, value: &str) -> BenchResult<Stri
             options.blob_gc_force_threshold = v;
             Ok(v.to_string())
         }
+        "delayed_write_rate" => {
+            let v: u64 = value
+                .parse()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| bad("a positive number of bytes per second"))?;
+            options.delayed_write_rate = v;
+            Ok(v.to_string())
+        }
+        "soft_pending_compaction_bytes_limit" => {
+            let v: u64 = value
+                .parse()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| bad("a positive number of bytes"))?;
+            options.soft_pending_compaction_bytes_limit = v;
+            Ok(v.to_string())
+        }
         _ => Err(format!(
             "--ferrite-opt: unknown key {key:?}; expected concurrent_memtable_writes, \
              block_cache_bytes, write_buffer_size, compression, blob_value_threshold, \
-             blob_gc_age_cutoff or blob_gc_force_threshold"
+             blob_gc_age_cutoff, blob_gc_force_threshold, delayed_write_rate or \
+             soft_pending_compaction_bytes_limit"
         )
         .into()),
     }
@@ -243,6 +262,8 @@ mod tests {
             "blob_value_threshold=0512",
             "blob_gc_age_cutoff=0.5",
             "blob_gc_force_threshold=1",
+            "delayed_write_rate=08388608",
+            "soft_pending_compaction_bytes_limit=1073741824",
         ])
         .unwrap();
         let mut options = Options::default();
@@ -258,6 +279,9 @@ mod tests {
         assert_eq!(opts["blob_value_threshold"], "512");
         assert_eq!(options.blob_gc_age_cutoff, 0.5);
         assert_eq!(options.blob_gc_force_threshold, 1.0);
+        assert_eq!(options.delayed_write_rate, 8 << 20);
+        assert_eq!(opts["delayed_write_rate"], "8388608");
+        assert_eq!(options.soft_pending_compaction_bytes_limit, 1 << 30);
 
         for (args, message) in [
             (vec!["nope=1"], "unknown key"),
@@ -270,6 +294,11 @@ mod tests {
             (vec!["blob_value_threshold=big"], "a positive number"),
             (vec!["blob_gc_age_cutoff=1.5"], "a number from 0 to 1"),
             (vec!["blob_gc_force_threshold=nan"], "a number from 0 to 1"),
+            (vec!["delayed_write_rate=0"], "a positive number"),
+            (
+                vec!["soft_pending_compaction_bytes_limit=-1"],
+                "a positive number",
+            ),
             (
                 vec!["block_cache_bytes=1", "block_cache_bytes=2"],
                 "more than once",

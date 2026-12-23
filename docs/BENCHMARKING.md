@@ -130,6 +130,8 @@ diagnosing or tuning runs. It is an error with any other engine.
 | `blob_value_threshold` | bytes, greater than 0; values at least this long go to blob files (default: off) |
 | `blob_gc_age_cutoff` | fraction `0..=1` of the oldest blob files collected |
 | `blob_gc_force_threshold` | fraction `0..=1`; garbage ratio that forces a collection |
+| `delayed_write_rate` | bytes per second, greater than 0; write rate when compaction first falls behind (default 16 MiB/s) |
+| `soft_pending_compaction_bytes_limit` | bytes, greater than 0; compaction backlog above which writes are delayed (default 1 GiB) |
 
 The overrides are recorded in the report as `ferrite_opts` (absent when there
 are none). `bench/summarize.py` gives each combination of `--txn`, `--settle`

@@ -102,7 +102,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -126,7 +126,8 @@ use crate::stats::{Counters, Stats, add};
 use crate::super_version::{Guard, Published, SuperVersion};
 use crate::table_cache::TableCache;
 use crate::version_edit::{BlobFileMetaData, FileMetaData, VersionEdit};
-use crate::version_set::VersionSet;
+use crate::version_set::{Version, VersionSet};
+use crate::write_delay::{self, WriteDelay};
 
 /// A frozen memtable waiting to be flushed.
 #[derive(Debug, Clone)]
@@ -149,6 +150,13 @@ struct LogState {
     /// before a newer one is started, so that a crash can never keep a later
     /// WAL's records while losing an earlier one's.
     unsynced: bool,
+    /// Write debt for the proportional delay; see [`write_delay`].
+    delay: WriteDelay,
+    /// `pending_compaction_bytes` of the version it was computed for, so
+    /// that it is recomputed only when the version changes. A weak pointer
+    /// does not keep the version's files alive, and keeps the allocation, so
+    /// a later version cannot reuse its address.
+    pending: (Weak<Version>, u64),
 }
 
 /// Everything the background threads share with the write path.
@@ -371,6 +379,8 @@ impl Db {
                 wal,
                 last_seq,
                 unsynced: false,
+                delay: WriteDelay::default(),
+                pending: (Weak::new(), 0),
             }),
             state: Mutex::new(State {
                 mem: active,
@@ -551,9 +561,11 @@ impl Db {
     pub fn stats(&self) -> Stats {
         let inner = &self.inner;
         let snapshots = inner.snapshots.summary();
-        inner
-            .counters
-            .snapshot(&inner.super_version().0.version, snapshots)
+        let version = &inner.super_version().0.version;
+        let mut stats = inner.counters.snapshot(version, snapshots);
+        stats.pending_compaction_bytes =
+            write_delay::pending_compaction_bytes(version, &inner.opts);
+        stats
     }
 
     /// Block cache lookups that hit and that missed (diagnostics and tests).
@@ -868,7 +880,7 @@ impl DbInner {
         let mut log = self.lock_log();
         let is_flush = members[0].is_flush;
         let mem = {
-            let (st, switched) = self.make_room(&mut log, is_flush)?;
+            let (st, switched) = self.make_room(&mut log, is_flush, members)?;
             if is_flush {
                 debug_assert!(members.len() == 1 && members[0].check.is_none());
                 return Ok(switched.or_else(|| st.imms.back().map(|imm| imm.id)));
@@ -1173,10 +1185,15 @@ impl DbInner {
     /// even with L0 at the stop trigger. A flush request is never slowed or
     /// stopped by L0; it waits only for room in the immutable queue, which
     /// needs nothing but the flush thread.
+    ///
+    /// Under compaction pressure a write group (`members`) is charged for its
+    /// bytes and may sleep first, once, without the state lock (see
+    /// [`write_delay`]).
     fn make_room<'a>(
         &'a self,
         log: &mut LogState,
         is_flush: bool,
+        members: &[Arc<Writer>],
     ) -> Result<(MutexGuard<'a, State>, Option<u64>)> {
         let max_memtables = self.opts.max_write_buffer_number.max(2);
         let mut may_delay = !is_flush;
@@ -1186,17 +1203,25 @@ impl DbInner {
             if let Some(e) = &st.bg_error {
                 break Err(e.clone());
             }
-            let level0 = st.versions.current().files[0].len();
-            if may_delay && level0 >= self.opts.level0_slowdown_writes_trigger {
+            let version = st.versions.current();
+            let level0 = version.files[0].len();
+            if may_delay {
                 may_delay = false;
-                drop(st);
-                add(&self.counters.slowdowns, 1);
-                let start = Instant::now();
-                std::thread::sleep(SLOWDOWN_DELAY);
-                add(&self.counters.stall_micros, micros_since(start));
-                st = self.lock_state();
-                continue;
+                if let Some(sleep) = self.charge_delay(log, &version, members) {
+                    drop(st);
+                    add(&self.counters.slowdowns, 1);
+                    let start = Instant::now();
+                    std::thread::sleep(sleep);
+                    let slept = start.elapsed();
+                    log.delay.paid(slept);
+                    let micros = slept.as_micros() as u64;
+                    add(&self.counters.stall_micros, micros);
+                    add(&self.counters.delay_micros, micros);
+                    st = self.lock_state();
+                    continue;
+                }
             }
+            drop(version);
             let full = st.mem.approximate_memory_usage() >= self.opts.write_buffer_size;
             if st.mem.is_empty() || !(is_flush || full) {
                 break Ok(false);
@@ -1222,6 +1247,29 @@ impl DbInner {
         }
         let (st, id) = self.switch_memtable(log, st)?;
         Ok((st, Some(id)))
+    }
+
+    /// Charges a write group for its bytes against the proportional write
+    /// delay, and returns how long its leader must sleep, if at all.
+    /// Without pressure this is two comparisons (and, once per new version,
+    /// a sum of level sizes), and resets the debt.
+    fn charge_delay(
+        &self,
+        log: &mut LogState,
+        version: &Arc<Version>,
+        members: &[Arc<Writer>],
+    ) -> Option<Duration> {
+        if !std::ptr::eq(log.pending.0.as_ptr(), Arc::as_ptr(version)) {
+            let bytes = write_delay::pending_compaction_bytes(version, &self.opts);
+            log.pending = (Arc::downgrade(version), bytes);
+        }
+        let p = write_delay::pressure(version.files[0].len(), log.pending.1, &self.opts);
+        let mut bytes = 0;
+        if p > 0.0 {
+            add(&self.counters.delayed_groups, 1);
+            bytes = members.iter().map(|m| m.size as u64).sum();
+        }
+        log.delay.charge(p, bytes, &self.opts)
     }
 
     /// Freezes the active memtable and starts a new one with a new WAL.
@@ -1685,9 +1733,6 @@ impl DbInner {
 #[cfg(test)]
 #[path = "newest_seq_tests.rs"]
 mod newest_seq_tests;
-
-/// How long a write group sleeps while L0 is at the slowdown trigger.
-const SLOWDOWN_DELAY: Duration = Duration::from_millis(1);
 
 fn micros_since(start: Instant) -> u64 {
     start.elapsed().as_micros() as u64

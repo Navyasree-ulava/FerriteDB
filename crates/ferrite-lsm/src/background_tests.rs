@@ -595,30 +595,77 @@ fn a_trivial_move_releases_a_stopped_writer() {
     assert!(db.stats().levels[1].trivial_moves > 0);
 }
 
+/// Writes `count` puts of `size`-byte values from key `*next` on and
+/// returns the delay they were made to sleep.
+fn put_values(db: &Db, next: &mut usize, count: usize, size: usize) -> Duration {
+    let before = db.stats().delay_micros;
+    for _ in 0..count {
+        db.put(key(*next), vec![b'v'; size]).unwrap();
+        *next += 1;
+    }
+    Duration::from_micros(db.stats().delay_micros - before)
+}
+
+/// Below the slowdown trigger nothing is charged; at it and above, write
+/// groups sleep in proportion to their bytes, more with each L0 file, and
+/// still make progress. (Replaces the test of the fixed 1 ms slowdown,
+/// which slept once per group whatever its size.)
 #[test]
-fn slowdowns_are_counted_once_per_group() {
+fn writes_under_pressure_sleep_in_proportion_to_their_bytes() {
+    const KIB: u64 = 1024;
     let (_mem, _gate, fs) = gated();
     let opts = Options {
         write_buffer_size: 1 << 20,
-        ..triggers(2, 3, 100)
+        // 2 MiB/s at no pressure; with these triggers, a third of the way
+        // per L0 file from 3 to 5.
+        delayed_write_rate: 2 * 1024 * KIB,
+        ..triggers(2, 3, 5)
     };
-    let db = open(&fs, opts);
-    let _paused = Paused::new(&db);
+    let db = open(&fs, opts.clone());
+    let paused = Paused::new(&db);
     let mut n = 0;
-    // Each of these writes sees fewer files than the trigger, and flushes
-    // are never slowed.
-    add_level0_files(&db, &mut n, 3);
-    assert_eq!(db.stats().slowdowns, 0);
-    assert_eq!(db.stats().stall_micros, 0);
-    for i in 1..=5 {
-        db.put(key(n), value(n)).unwrap();
-        n += 1;
-        assert_eq!(db.stats().slowdowns, i);
+    // Flushes are never slowed, and neither is anything below the trigger.
+    add_level0_files(&db, &mut n, 2);
+    let none = put_values(&db, &mut n, 8, 8 * KIB as usize);
+    let stats = db.stats();
+    assert_eq!(none, Duration::ZERO);
+    assert_eq!(
+        (stats.delayed_groups, stats.slowdowns, stats.stall_micros),
+        (0, 0, 0)
+    );
+
+    // 32 KiB at each of 3, 4 and 5 L0 files (the last at the stop trigger,
+    // where writes that fit in the memtable still go ahead).
+    let mut last = Duration::ZERO;
+    for files in 3..=5 {
+        add_level0_files(&db, &mut n, 1);
+        assert_eq!(db.level_file_counts()[0], files);
+        let groups = db.stats().delayed_groups;
+        let slept = put_values(&db, &mut n, 4, 8 * KIB as usize);
+        assert_eq!(db.stats().delayed_groups - groups, 4);
+        let p = crate::write_delay::pressure(files, 0, &opts);
+        let rate = crate::write_delay::write_rate(p, &opts);
+        let owed = Duration::from_secs_f64((32 * KIB) as f64 / rate);
+        // Debt below the 2 ms floor may still be owed, and the previous
+        // step's oversleep credited (up to a 15.6 ms timer tick).
+        let slack = crate::write_delay::SLEEP_FLOOR + Duration::from_millis(20);
+        assert!(slept + slack >= owed, "{files} files: {slept:?} < {owed:?}");
+        assert!(slept > last, "{files} files: {slept:?} after {last:?}");
+        last = slept;
     }
-    assert!(db.stats().stall_micros >= 5_000);
-    assert_eq!(db.stats().stops, 0);
+    let stats = db.stats();
+    assert!(stats.slowdowns > 0 && stats.slowdowns <= stats.delayed_groups);
+    assert!(stats.delay_micros <= stats.stall_micros);
+    assert_eq!(stats.stops, 0);
+
+    // A small write at full pressure pays far less than a large one: 100
+    // bytes owe ~0.8 ms, below the floor, so they need not sleep at all.
+    let small = put_values(&db, &mut n, 1, 100);
+    assert!(small < last / 4, "{small:?}");
     db.flush().unwrap();
-    assert_eq!(db.stats().slowdowns, 5);
+    drop(paused);
+    db.wait_for_compactions().unwrap();
+    assert_eq!(db.get(key(n - 1)).unwrap(), Some(vec![b'v'; 100]));
 }
 
 #[test]

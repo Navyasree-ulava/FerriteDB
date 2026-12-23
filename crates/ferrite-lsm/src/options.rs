@@ -61,8 +61,11 @@ pub struct Options {
     /// Number of L0 files that triggers compacting them into L1.
     pub level0_file_compaction_trigger: usize,
     /// Number of L0 files at which writes are slowed down, to give
-    /// compaction a chance to catch up: each write group sleeps 1 ms once
-    /// before it commits.
+    /// compaction a chance to catch up: write groups are charged for their
+    /// bytes at a rate that falls from `delayed_write_rate` at this many
+    /// files to a sixteenth of it at `level0_stop_writes_trigger`, and the
+    /// leader sleeps off the charge in steps of at least 2 ms (see
+    /// `docs/WRITE-LATENCY.md`).
     ///
     /// Opening a database requires `level0_file_compaction_trigger <=
     /// level0_slowdown_writes_trigger <= level0_stop_writes_trigger`, so
@@ -76,6 +79,23 @@ pub struct Options {
     /// waiting to be flushed. Must be at least 1 and at least
     /// `level0_slowdown_writes_trigger`.
     pub level0_stop_writes_trigger: usize,
+    /// Write rate, in bytes per second, allowed when compaction first falls
+    /// behind. From `level0_slowdown_writes_trigger` L0 files on, the rate
+    /// falls by the same factor with each further file, reaching a sixteenth
+    /// of this at `level0_stop_writes_trigger` (with the default triggers,
+    /// 0.57 of it at 8 files, 0.33 at 9, and so on). The same rate
+    /// applies when the bytes waiting for compaction pass
+    /// `soft_pending_compaction_bytes_limit`, falling to a sixteenth at twice
+    /// that. Without such pressure, writes are not delayed at all. Must be
+    /// at least 1. The default, 16 MiB/s, is RocksDB's.
+    pub delayed_write_rate: u64,
+    /// Bytes waiting for compaction (all of L0 once it has
+    /// `level0_file_compaction_trigger` files, plus each level's bytes over
+    /// its limit, the bottom level excepted) above which writes are slowed
+    /// as by `delayed_write_rate`. Writes never stop for this, however far
+    /// it is exceeded. Must be at least 1; `u64::MAX` turns it off. The
+    /// default is 1 GiB, four times the default `max_bytes_for_level_base`.
+    pub soft_pending_compaction_bytes_limit: u64,
     /// Size limit of L1 in bytes.
     pub max_bytes_for_level_base: u64,
     /// How many times larger each level below L1 may be than the one above.
@@ -149,6 +169,19 @@ impl Options {
                  <= stop ({stop}), with stop at least 1"
             )));
         }
+        for (name, value) in [
+            ("delayed_write_rate", self.delayed_write_rate),
+            (
+                "soft_pending_compaction_bytes_limit",
+                self.soft_pending_compaction_bytes_limit,
+            ),
+        ] {
+            if value == 0 {
+                return Err(ferrite_core::Error::invalid_argument(format!(
+                    "{name} must be at least 1"
+                )));
+            }
+        }
         if self.blob_value_threshold == Some(0) {
             return Err(ferrite_core::Error::invalid_argument(
                 "blob_value_threshold must be at least 1 byte",
@@ -184,6 +217,8 @@ impl Default for Options {
             level0_file_compaction_trigger: 4,
             level0_slowdown_writes_trigger: 8,
             level0_stop_writes_trigger: 12,
+            delayed_write_rate: 16 * 1024 * 1024,
+            soft_pending_compaction_bytes_limit: 1024 * 1024 * 1024,
             max_bytes_for_level_base: 256 * 1024 * 1024,
             level_size_multiplier: 10,
             target_file_size: 32 * 1024 * 1024,

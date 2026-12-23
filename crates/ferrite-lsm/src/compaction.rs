@@ -79,7 +79,7 @@ pub(crate) struct Merged {
 }
 
 /// Byte limit of a level below L0.
-fn level_limit(opts: &Options, level: usize) -> u64 {
+pub(crate) fn level_limit(opts: &Options, level: usize) -> u64 {
     (1..level).fold(opts.max_bytes_for_level_base, |limit, _| {
         limit.saturating_mul(opts.level_size_multiplier)
     })

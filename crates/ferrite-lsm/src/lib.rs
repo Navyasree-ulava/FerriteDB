@@ -37,6 +37,7 @@ mod table_cache;
 mod txn;
 pub mod version_edit;
 pub mod version_set;
+mod write_delay;
 
 #[cfg(test)]
 mod background_tests;

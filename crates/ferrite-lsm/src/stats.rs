@@ -39,8 +39,20 @@ pub struct Stats {
     /// Microseconds write groups and flushes spent delayed or blocked by
     /// backpressure. A wait is added when it ends.
     pub stall_micros: u64,
-    /// Write groups delayed because L0 had reached the slowdown trigger.
+    /// Sleeps taken by write group leaders to pay the proportional write
+    /// delay (`Options::delayed_write_rate`). Groups are charged for their
+    /// bytes and sleep only once the charges add up to 2 ms, so this is at
+    /// most `delayed_groups`.
     pub slowdowns: u64,
+    /// Write groups charged a delay because L0 had reached the slowdown
+    /// trigger or too many bytes were waiting for compaction.
+    pub delayed_groups: u64,
+    /// Microseconds of `stall_micros` spent in the sleeps counted by
+    /// `slowdowns`.
+    pub delay_micros: u64,
+    /// Bytes waiting for compaction, as compared with
+    /// `Options::soft_pending_compaction_bytes_limit`.
+    pub pending_compaction_bytes: u64,
     /// Write groups and flushes that had to block: for a background flush,
     /// or (writes only) for compaction to bring L0 below the stop trigger.
     /// Counted when the wait begins.
@@ -135,6 +147,8 @@ pub(crate) struct Counters {
     pub(crate) gets: AtomicU64,
     pub(crate) stall_micros: AtomicU64,
     pub(crate) slowdowns: AtomicU64,
+    pub(crate) delayed_groups: AtomicU64,
+    pub(crate) delay_micros: AtomicU64,
     pub(crate) stops: AtomicU64,
     pub(crate) write_groups: AtomicU64,
     pub(crate) grouped_writers: AtomicU64,
@@ -175,6 +189,10 @@ impl Counters {
             gets: load(&self.gets),
             stall_micros: load(&self.stall_micros),
             slowdowns: load(&self.slowdowns),
+            delayed_groups: load(&self.delayed_groups),
+            delay_micros: load(&self.delay_micros),
+            // Needs the options; `Db::stats` fills it in.
+            pending_compaction_bytes: 0,
             stops: load(&self.stops),
             write_groups: load(&self.write_groups),
             grouped_writers: load(&self.grouped_writers),

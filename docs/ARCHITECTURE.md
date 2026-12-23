@@ -160,20 +160,34 @@ bounds memory.
 writing its group, the leader makes room, as in LevelDB:
 
 1. If a background error is set, the group fails.
-2. If L0 has `level0_slowdown_writes_trigger` files (default 8), the leader
-   sleeps 1 ms, at most once per group and without the state lock.
+2. Under compaction pressure, the group is charged a **proportional write
+   delay** (`write_delay.rs`, design in [WRITE-LATENCY.md](WRITE-LATENCY.md)).
+   Pressure `p` is the larger of `(L0 - slowdown + 1) / (stop - slowdown + 1)`
+   once L0 has `level0_slowdown_writes_trigger` files (default 8), and
+   `pending / soft_pending_compaction_bytes_limit - 1`, both clamped to
+   `0..=1`; `pending` is all of L0 once it reaches its compaction trigger plus
+   each level's bytes over its limit (bottom excepted), recomputed only when
+   the version changes. The rate is `delayed_write_rate * 2^(-4p)` (default
+   16 MiB/s, down to a sixteenth), and the group's bytes divided by it are
+   added to a debt kept in the log state (only the leader touches it). Once
+   the debt reaches 2 ms the leader sleeps it, without the state lock and at
+   most 100 ms at a time, and subtracts the time it actually slept, so
+   oversleeping on a coarse timer is credited. Without pressure nothing is
+   charged and the debt is forgotten. The delay never waits on a condition,
+   so it cannot hang a leader, and there is no stop on pending bytes.
 3. If the memtable has room, the group proceeds, whatever the size of L0.
 4. If `max_write_buffer_number` memtables exist, or L0 has
    `level0_stop_writes_trigger` files (default 12), the leader waits for a
    flush or compaction to finish and starts over.
 5. Otherwise it switches the memtable.
 
-`Db::flush` skips the slowdown and the L0 stop and waits only for room for
+`Db::flush` skips the delay and the L0 stop and waits only for room for
 another memtable, so explicit flushes can take L0 past the stop trigger. (A
 flush is a queue entry, so one that arrives behind a stopped write still
-waits for that write.) `Stats` counts `slowdowns`, `stops` and the time spent
-in both as `stall_micros`. Phase 5 replaces abrupt stalls with smooth rate
-limiting to protect p99 write latency.
+waits for that write.) `Stats` counts `delayed_groups` (groups charged),
+`slowdowns` (sleeps), `stops`, and the time spent in sleeps and stops as
+`stall_micros`, of which `delay_micros` is the sleeps; it also reports
+`pending_compaction_bytes`.
 
 `Db::flush` switches a non-empty memtable through the write queue and waits
 until it and every older immutable memtable are in L0 and the MANIFEST. It
