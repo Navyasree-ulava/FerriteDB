@@ -91,7 +91,9 @@ slowdown when unused; transactions cost about 15% on YCSB F
 ## Phase 5: optimization (each change benchmarked against its baseline)
 
 - Profile-driven allocation and CPU work (flamegraphs committed with results)
-- Hardware CRC32C; LZ4 block compression
+- Hardware CRC32C (reads 14% faster); LZ4 block compression, off by default
+  (halves the disk use of half-compressible values, costs about 6% of random
+  read speed on incompressible ones; [results](../bench-results/README.md))
 - Key-value separation (value log + GC) → target T2. Implemented behind
   `Options::blob_value_threshold`, off by default, including garbage
   collection and turning it off again ([design](KV-SEPARATION.md), with the
