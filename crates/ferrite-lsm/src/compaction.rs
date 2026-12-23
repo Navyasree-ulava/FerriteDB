@@ -180,10 +180,20 @@ fn pick_by_size(
             bytes as f64 / level_limit(opts, level).max(1) as f64
         }
     };
+    // Once L0 is deep enough to slow writers down, clearing it comes first
+    // whatever the scores: the one compaction thread must not sit on a deeper
+    // level while writers wait. (Forced blob GC is only tried when no level
+    // is over its limit, so it never gets ahead of this.)
+    let l0_backlog =
+        version.files[0].len() >= opts.level0_slowdown_writes_trigger.max(1) && score(0) >= 1.0;
     // The bottom level has nowhere to go.
-    let level = (0..NUM_LEVELS - 1)
-        .filter(|&l| !version.files[l].is_empty() && score(l) >= 1.0)
-        .max_by(|&a, &b| score(a).total_cmp(&score(b)))?;
+    let level = if l0_backlog {
+        0
+    } else {
+        (0..NUM_LEVELS - 1)
+            .filter(|&l| !version.files[l].is_empty() && score(l) >= 1.0)
+            .max_by(|&a, &b| score(a).total_cmp(&score(b)))?
+    };
 
     let files = &version.files[level];
     let inputs = if level == 0 {
@@ -612,6 +622,78 @@ mod tests {
         assert_eq!(numbers(&c.inputs), [1, 2]);
         assert_eq!(numbers(&c.next_inputs), [4, 5]);
         assert!(!c.is_trivial_move());
+    }
+
+    fn backlog_opts() -> Options {
+        Options {
+            level0_file_compaction_trigger: 2,
+            level0_slowdown_writes_trigger: 4,
+            level0_stop_writes_trigger: 6,
+            ..opts()
+        }
+    }
+
+    /// L1 at score 5 (500 of 100 bytes) and `l0` small L0 files.
+    fn deep_backlog(l0: u64) -> Version {
+        let mut v = Version::default();
+        v.files[0] = (1..=l0).map(|n| file(n, 10, "a", "z")).collect();
+        v.files[1] = vec![file(50, 500, "a", "z")];
+        v
+    }
+
+    #[test]
+    fn l0_at_the_slowdown_trigger_goes_before_a_higher_scoring_level() {
+        // L0 scores 2.0, L1 scores 5.0.
+        let c = pick(&deep_backlog(4), &backlog_opts(), &Default::default()).unwrap();
+        assert_eq!(c.level, 0);
+        assert_eq!(numbers(&c.inputs), [1, 2, 3, 4]);
+        let c = pick(&deep_backlog(5), &backlog_opts(), &Default::default()).unwrap();
+        assert_eq!(c.level, 0);
+    }
+
+    #[test]
+    fn below_the_slowdown_trigger_the_highest_score_still_wins() {
+        let c = pick(&deep_backlog(3), &backlog_opts(), &Default::default()).unwrap();
+        assert_eq!(c.level, 1);
+        // And with L0 scoring higher below the trigger, L0 wins by score.
+        let mut v = Version::default();
+        v.files[0] = (1..=3).map(|n| file(n, 10, "a", "z")).collect();
+        v.files[1] = vec![file(50, 140, "a", "z")];
+        let c = pick(&v, &backlog_opts(), &Default::default()).unwrap();
+        assert_eq!(c.level, 0);
+    }
+
+    #[test]
+    fn deeper_levels_still_tie_break_by_score_without_a_backlog() {
+        let mut v = Version::default();
+        v.files[1] = vec![file(1, 150, "a", "c")];
+        v.files[2] = vec![file(2, 3000, "a", "c")]; // 3000 / 1000 = 3.0
+        let c = pick(&v, &backlog_opts(), &Default::default()).unwrap();
+        assert_eq!(c.level, 2);
+    }
+
+    #[test]
+    fn l0_backlog_pick_takes_the_overlap_below_and_beats_forced_gc() {
+        let mut v = deep_backlog(4);
+        v.blob_files.insert(5, blob_file(5, 900));
+        v.files[3] = vec![with_refs(file(60, 1, "a", "z"), &[5])];
+        let with_backlog = Options {
+            level0_slowdown_writes_trigger: 4,
+            ..gc_opts(0.0, 0.5)
+        };
+        let c = pick(&v, &with_backlog, &Default::default()).unwrap();
+        assert!(!c.forced_blob_gc);
+        assert_eq!(c.level, 0);
+        assert_eq!(numbers(&c.next_inputs), [50]);
+        // With no level over its limit, the forced pick still happens.
+        let mut w = Version::default();
+        w.blob_files.insert(5, blob_file(5, 900));
+        w.files[3] = vec![with_refs(file(60, 1, "a", "z"), &[5])];
+        assert!(
+            pick(&w, &gc_opts(0.0, 0.5), &Default::default())
+                .unwrap()
+                .forced_blob_gc
+        );
     }
 
     #[test]

@@ -248,6 +248,15 @@ level Ln (n ≥ 1) is a sorted run of non-overlapping tables with a size target
 10× the previous level. When a level exceeds its target, a table is merged
 into the overlapping tables of the next level.
 
+**L0 first under backlog**: normally the level with the highest score is
+picked. Once L0 holds `level0_slowdown_writes_trigger` files (writers are
+being slowed), L0 -> L1 is picked ahead of every other level whatever the
+scores, because the single compaction thread must not work on a deeper level
+while writers wait. Forced blob garbage collection is only tried when no
+level is over its limit, so it cannot get ahead of L0 either. Compactions
+are picked only when none is running, so one already working on L0/L1 files
+is never overlapped.
+
 A merge is given the oldest sequence number that may still be read: the
 oldest live snapshot, or the visible number if that is older, computed right
 after the pick (see [MVCC and snapshots](#mvcc-and-snapshots)). It keeps every version
