@@ -2,7 +2,9 @@
 
 **Not a publishable result**, for the same reasons as the
 [Phase 1 baseline](2026-12-08-windows-nvme.md), and only 3 repetitions.
-Plugged in, `main` at `6906371`, 16 KiB values, 130,944 keys (2 GB of logical
+Power source not verified during the run (the charger has dropped to battery
+between runs on this laptop before), so absolute speeds are indicative only and
+the paired, interleaved ratios are what to read. `main` at `6906371`, 16 KiB values, 130,944 keys (2 GB of logical
 data), buffered writes, `blob_value_threshold=512` against off, the two
 interleaved. Raw reports: `2026-12-23-windows-nvme-large-values-2gb.jsonl`.
 

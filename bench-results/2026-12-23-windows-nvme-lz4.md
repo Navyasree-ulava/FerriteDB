@@ -1,8 +1,9 @@
 # LZ4 block compression, 2026-12-23
 
 **Not a publishable result**, for the same reasons as the
-[Phase 1 baseline](2026-12-08-windows-nvme.md), and only 3 repetitions. Plugged
-in, `main` at `a29e222`, 1 KiB values, 500,000 keys (about 500 MB), buffered
+[Phase 1 baseline](2026-12-08-windows-nvme.md), and only 3 repetitions. Power source not verified during the run (the charger has dropped to battery
+between runs on this laptop before), so absolute speeds are indicative only and
+the paired, interleaved ratios are what to read. `main` at `a29e222`, 1 KiB values, 500,000 keys (about 500 MB), buffered
 writes, one thread. `compression=lz4` against the default (none), interleaved.
 `--compressibility` is the fraction of each value that is a repeating filler:
 0.0 is random bytes that cannot be compressed (the worst case), 0.5 is half

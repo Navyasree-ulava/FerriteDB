@@ -5,7 +5,9 @@
 workload. It follows the [2 GB run](2026-12-23-windows-nvme-large-values-2gb.md),
 where overwrites with blob storage on were 17% slower than with it off.
 
-Plugged in, `main` at `cffd735`, `overwrite` (settled), 16 KiB values, 130,944
+Power source not verified during the run (the charger has dropped to battery
+between runs on this laptop before), so absolute speeds are indicative only and
+the paired, interleaved ratios are what to read. `main` at `cffd735`, `overwrite` (settled), 16 KiB values, 130,944
 keys (2 GB), buffered writes. `blob_value_threshold=512` with three values of
 `blob_gc_age_cutoff`, each against blobs off. 3 repetitions, configurations
 rotated. Raw reports: `2026-12-23-windows-nvme-blob-gc-cutoff.jsonl`. The cutoff is the fraction of the oldest
