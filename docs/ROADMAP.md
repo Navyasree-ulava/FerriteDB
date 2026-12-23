@@ -95,7 +95,12 @@ slowdown when unused; transactions cost about 15% on YCSB F
 - Key-value separation (value log + GC) → target T2. Implemented behind
   `Options::blob_value_threshold`, off by default, including garbage
   collection and turning it off again ([design](KV-SEPARATION.md), with the
-  known limits). Not benchmarked yet, so T2 is not claimed
+  known limits). Measured against itself with the option off: at 2 GB of
+  16 KiB values writes are 50% faster with 27% less write amplification and
+  reads 46% faster, but overwrites are 17% slower because of garbage
+  collection work, and scans of 1 KiB values are 39% slower
+  ([results](../bench-results/README.md)). T2 is a comparison with RocksDB,
+  which has not been run, so it is not claimed
 - Compaction rate limiting and prioritization → target T3
 - Partitioned index and filters for large tables
 - Linux: direct I/O and io_uring for compaction and WAL, behind options
