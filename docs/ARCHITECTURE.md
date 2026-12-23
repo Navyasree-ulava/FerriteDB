@@ -264,16 +264,47 @@ compaction stay on disk until no reader holds a version that lists them.
 `Db::stats` reports bytes written and compacted per level, because cutting
 write amplification is one of the target wins (see [ROADMAP](ROADMAP.md#target-workloads)).
 
-Planned options: tiered/universal compaction for write-heavy loads, and
-**key-value separation** (WiscKey) in Phase 5, where large values live in an
-append-only value log and the tree stores only pointers, so compaction stops
-rewriting large values.
+Planned: tiered/universal compaction for write-heavy loads.
+
+## Key-value separation
+
+Off by default; `Options::blob_value_threshold` turns it on. The full design
+is in [KV-SEPARATION.md](KV-SEPARATION.md). In short:
+
+* A flush writes each value at or above the threshold to a **blob file**
+  (`.blob`) and stores a pointer in the table. The WAL and memtables are
+  unchanged. The blob file and the table that references it become live in
+  one MANIFEST record, after both are synced.
+* Reads follow the pointer through a cache of open blob files. A scan does
+  one random read per separated value.
+* Every table's metadata lists the blob files it references. A blob file is
+  live while a table in any reachable version lists it, and is deleted by
+  ordinary obsolete-file cleanup after that.
+* Compactions copy pointers, except into the oldest blob files, whose live
+  values they rewrite (garbage collection). A file with too much garbage can
+  force a compaction of a table above the bottom level.
+* With the option off again, compactions put the values they read back into
+  the tables, including compactions that would otherwise be trivial moves.
+
+Limits: there is no manual compaction and the bottom level is never picked,
+so a blob file referenced only from bottom-level tables is neither garbage
+collected nor drained until a compaction from the level above happens to
+overlap those tables. That can be never. Such space is not reclaimed, and a
+database in this state stays in the blob format even with the option off.
 
 ## Manifest and recovery
 
 The **MANIFEST** is a log of `VersionEdit`s (tables added/removed per level,
-next file number, last sequence number, log number). `CURRENT` names the live
-MANIFEST and is replaced with write-to-temp, fsync, rename, fsync-directory.
+blob files added/removed, next file number, last sequence number, log number).
+`CURRENT` names the live MANIFEST and is replaced with write-to-temp, fsync,
+rename, fsync-directory.
+
+A database that holds blob files has a feature bit set in its MANIFEST, and
+builds from before blob support refuse to open it (they report the MANIFEST
+as corrupt, without changing any file). The edit that removes the last blob
+file clears the bit. The MANIFEST in use still contains the older records, so
+an older build can open the database only after this build has opened it once
+more and written a fresh MANIFEST.
 
 Recovery on open:
 

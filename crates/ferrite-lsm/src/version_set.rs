@@ -191,8 +191,8 @@ pub struct VersionSet {
     next_file_number: u64,
     log_number: u64,
     last_sequence: SeqNo,
-    /// Feature bitmask in force (`FEATURE_*`); 0 for a database that has
-    /// never used blob files.
+    /// Feature bitmask in force (`FEATURE_*`); 0 for a database that holds
+    /// no blob files.
     features: u64,
     manifest: LogWriter,
     manifest_number: u64,
@@ -224,6 +224,9 @@ impl VersionSet {
             features = edit.features.unwrap_or(features);
         }
         check_features_cover(&version, features)?;
+        if version.blob_files.is_empty() {
+            features &= !FEATURE_BLOB_FILES;
+        }
         let (Some(next_file), Some(log_number), Some(last_seq)) = (next_file, log_number, last_seq)
         else {
             return Err(Error::corruption(format!(
@@ -311,7 +314,8 @@ impl VersionSet {
     /// Missing bookkeeping fields are filled in from the in-memory state,
     /// and the first edit that adds a blob file also sets the blob feature
     /// bit, so both become durable in the same record. Blob files that the
-    /// edit leaves unreferenced are added to its deleted blob files.
+    /// edit leaves unreferenced are added to its deleted blob files, and an
+    /// edit that leaves no blob files at all clears the feature bit.
     pub fn log_and_apply(&mut self, mut edit: VersionEdit) -> Result<()> {
         if let Some(n) = edit.log_number {
             debug_assert!(n >= self.log_number, "log number must not go backwards");
@@ -324,7 +328,7 @@ impl VersionSet {
                 edit.features = Some(have | FEATURE_BLOB_FILES);
             }
         }
-        let features = edit.features.unwrap_or(self.features);
+        let mut features = edit.features.unwrap_or(self.features);
         let mut next = self.current.apply(&edit)?;
         // A blob file whose last reference this edit removes is deleted by
         // the same edit, so the MANIFEST never keeps a file nothing can read.
@@ -336,6 +340,13 @@ impl VersionSet {
             next = self.current.apply(&edit)?;
         }
         check_features_cover(&next, features)?;
+        // With the last blob file gone, nothing needs a build that knows
+        // blobs. This MANIFEST still holds blob records; the one the next
+        // open installs will not, and older builds can read that one.
+        if next.blob_files.is_empty() && features & FEATURE_BLOB_FILES != 0 {
+            features &= !FEATURE_BLOB_FILES;
+            edit.features = Some(features);
+        }
         self.manifest.add_record(&edit.encode())?;
         self.manifest.sync()?;
         self.old.retain(|v| v.strong_count() > 0);
@@ -772,8 +783,13 @@ mod tests {
         .unwrap();
         assert!(vs.current().blob_files.is_empty());
         assert!(!vs.live_files().contains(&b2));
+        assert_eq!(vs.features(), 0, "cleared with the last blob file");
         drop(vs);
         let mut vs = VersionSet::recover(fs.clone(), &dir).unwrap();
+        assert_eq!(vs.features(), 0);
+        for r in manifest_records(&fs, &dir) {
+            legacy::decode(&r).unwrap();
+        }
         assert!(vs.current().blob_files.is_empty());
         // Deleting it again is refused.
         let err = vs
@@ -784,8 +800,7 @@ mod tests {
             .unwrap_err();
         assert!(err.is_corruption(), "{err}");
 
-        // Turning the feature off again (step 5) needs no blob files left;
-        // the MANIFEST written at the next open is readable by old builds.
+        // An explicit clear is accepted too, once no blob files are left.
         vs.log_and_apply(VersionEdit {
             features: Some(0),
             ..VersionEdit::default()

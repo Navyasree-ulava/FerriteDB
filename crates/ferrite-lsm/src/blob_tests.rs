@@ -868,6 +868,138 @@ fn relocation_inlines_values_below_a_raised_threshold() {
     assert_eq!(scan_all(&db).unwrap(), model);
 }
 
+/// With the option off, a compaction puts the values it reads back into
+/// its tables. Once no table references a blob file the feature bit clears,
+/// and after the next open the MANIFEST is one a pre-blob build reads.
+#[test]
+fn turning_separation_off_drains_blob_files_and_clears_the_feature_bit() {
+    let fs: Arc<dyn FileSystem> = Arc::new(MemFs::new());
+    // Levels too large to overflow, so the pointers stay in L1.
+    let db = open(&fs, forced_opts(1.0));
+    let mut model = Model::new();
+    for generation in [1u8, 2] {
+        for i in 0..100u32 {
+            let v = vec![generation; 50];
+            db.put(i.to_be_bytes(), &v).unwrap();
+            model.insert(i.to_be_bytes().to_vec(), v);
+        }
+        db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
+    }
+    let (version, features) = db.inner.current_version();
+    assert_eq!(features, crate::version_edit::FEATURE_BLOB_FILES);
+    assert!(version.files[1].iter().any(|f| !f.blob_refs.is_empty()));
+    drop((version, db));
+
+    let off = Options {
+        blob_value_threshold: None,
+        ..forced_opts(1.0)
+    };
+    let db = open(&fs, off.clone());
+    assert_eq!(scan_all(&db).unwrap(), model);
+    assert!(!live_blob_files(&db).is_empty(), "opening drains nothing");
+    // Two flushes spanning the keys, so L0 merges with the L1 file while
+    // most of its pointers are still the newest versions.
+    for _ in 0..2 {
+        for i in [0u32, 99] {
+            let v = vec![3; 50];
+            db.put(i.to_be_bytes(), &v).unwrap();
+            model.insert(i.to_be_bytes().to_vec(), v);
+        }
+        db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
+    }
+    let (version, features) = db.inner.current_version();
+    assert!(version.blob_files.is_empty());
+    assert_eq!(features, 0);
+    assert!(db.stats().blob_bytes_relocated > 0);
+    assert_eq!(db.stats().blob_bytes_written, 0);
+    assert_eq!(scan_all(&db).unwrap(), model);
+    drop(version);
+    // The MANIFEST in use still holds the records from before.
+    assert!(
+        manifest_records(fs.as_ref())
+            .iter()
+            .any(|r| legacy::decode(r).is_err())
+    );
+    drop(db);
+
+    let db = open(&fs, off);
+    db.inner.remove_obsolete_files().unwrap();
+    assert_blob_free(&db, fs.as_ref());
+    assert_eq!(scan_all(&db).unwrap(), model);
+}
+
+/// The bottom level is never picked for compaction, so pointers in it that
+/// no merge from above overlaps stay, and so do their blob files and the
+/// feature bit.
+#[test]
+fn pointers_in_the_bottom_level_keep_the_feature_bit_set() {
+    let bottom = crate::NUM_LEVELS - 1;
+    let fs: Arc<dyn FileSystem> = Arc::new(MemFs::new());
+    let db = open(&fs, opts(Some(8)));
+    let mut model = Model::new();
+    // Two L0 files reach the trigger, and leave nothing behind in L0.
+    for _ in 0..2 {
+        for i in 0..20u32 {
+            let v = vec![1; 50];
+            db.put(i.to_be_bytes(), &v).unwrap();
+            model.insert(i.to_be_bytes().to_vec(), v);
+        }
+        db.flush().unwrap();
+    }
+    db.wait_for_compactions().unwrap();
+    assert_eq!(db.stats().levels[0].files, 0, "setup");
+    let (version, _) = db.inner.current_version();
+    let refs_in = |v: &crate::version_set::Version| {
+        v.files[bottom]
+            .iter()
+            .filter(|f| !f.blob_refs.is_empty())
+            .map(|f| f.number)
+            .collect::<Vec<_>>()
+    };
+    let stranded = refs_in(&version);
+    assert!(!stranded.is_empty(), "setup: pointers reached the bottom");
+    drop((version, db));
+
+    let db = open(&fs, opts(None));
+    // New data far from the old keys: its compactions never read them.
+    for generation in 0..6u8 {
+        for i in 0..120u32 {
+            let k = (0xF000_0000 + i).to_be_bytes();
+            let v = vec![generation; 50];
+            db.put(k, &v).unwrap();
+            model.insert(k.to_vec(), v);
+        }
+        db.flush().unwrap();
+        db.wait_for_compactions().unwrap();
+    }
+    let (version, features) = db.inner.current_version();
+    assert!(
+        version.files[1..]
+            .iter()
+            .flatten()
+            .any(|f| f.blob_refs.is_empty()),
+        "setup: the new data was compacted"
+    );
+    assert_eq!(refs_in(&version), stranded);
+    assert!(!version.blob_files.is_empty());
+    assert_eq!(features, crate::version_edit::FEATURE_BLOB_FILES);
+    assert_eq!(scan_all(&db).unwrap(), model);
+    drop((version, db));
+    let db = open(&fs, opts(None));
+    let (version, features) = db.inner.current_version();
+    assert_eq!(refs_in(&version), stranded);
+    assert_eq!(features, crate::version_edit::FEATURE_BLOB_FILES);
+    assert!(
+        manifest_records(fs.as_ref())
+            .iter()
+            .any(|r| legacy::decode(r).is_err()),
+        "an older build must still refuse this database"
+    );
+    assert_eq!(scan_all(&db).unwrap(), model);
+}
+
 /// Options for the forced-collection tests: one L1 file, and no level ever
 /// over its limit, so only L0 and forced compactions run.
 fn forced_opts(force: f64) -> Options {

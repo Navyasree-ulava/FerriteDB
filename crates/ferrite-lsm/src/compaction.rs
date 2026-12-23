@@ -58,6 +58,9 @@ pub(crate) struct Compaction {
     /// Picked for blob garbage collection rather than because a level is
     /// over its limit. Such a compaction always rewrites its inputs.
     pub(crate) forced_blob_gc: bool,
+    /// Separation is off and an input holds value pointers, which this
+    /// compaction puts back inline. Such a compaction rewrites its inputs.
+    inline_blobs: bool,
 }
 
 /// What a merge wrote, and what it made garbage.
@@ -101,15 +104,17 @@ pub(crate) fn pick(
 
 /// The blob files whose values a compaction relocates: the oldest
 /// `blob_gc_age_cutoff` fraction, rounded down, by file number (numbers grow
-/// with time). Empty while separation is off, so that no new blob file is
-/// written then.
+/// with time). While separation is off it is every blob file: no value
+/// [`separates`] then, so each relocated value goes back inline, and no new
+/// blob file is written.
 fn age_cutoff_files(version: &Version, opts: &Options) -> BTreeMap<u64, u64> {
-    if opts.blob_value_threshold.is_none() {
-        return BTreeMap::new();
-    }
     let n = version.blob_files.len();
-    // `as` saturates, and the ratio is validated to `0..=1`.
-    let count = ((n as f64 * opts.blob_gc_age_cutoff) as usize).min(n);
+    let count = if opts.blob_value_threshold.is_none() {
+        n
+    } else {
+        // `as` saturates, and the ratio is validated to `0..=1`.
+        ((n as f64 * opts.blob_gc_age_cutoff) as usize).min(n)
+    };
     version
         .blob_files
         .values()
@@ -194,6 +199,10 @@ fn pick_by_size(
     };
     let mut c = with_overlaps(version, level, inputs);
     c.relocate = age_cutoff_files(version, opts);
+    // Otherwise a trivial move could carry pointers to the bottom level,
+    // where they might never be inlined.
+    c.inline_blobs =
+        opts.blob_value_threshold.is_none() && c.inputs.iter().any(|f| !f.blob_refs.is_empty());
     Some(c)
 }
 
@@ -218,15 +227,20 @@ fn with_overlaps(version: &Version, level: usize, inputs: Vec<Arc<FileMetaData>>
         smallest_snapshot: SeqNo::ZERO,
         relocate: BTreeMap::new(),
         forced_blob_gc: false,
+        inline_blobs: false,
     }
 }
 
 impl Compaction {
     /// A single file with nothing to merge with can just change level,
     /// unless it was picked to have its blob values rewritten. (Size-picked
-    /// moves keep their pointers: relocating would cost a full rewrite.)
+    /// moves keep their pointers, because relocating would cost a full
+    /// rewrite, except while separation is off.)
     pub(crate) fn is_trivial_move(&self) -> bool {
-        self.inputs.len() == 1 && self.next_inputs.is_empty() && !self.forced_blob_gc
+        self.inputs.len() == 1
+            && self.next_inputs.is_empty()
+            && !self.forced_blob_gc
+            && !self.inline_blobs
     }
 
     /// Whether no level below the output may hold `user_key`.
@@ -697,6 +711,7 @@ mod tests {
             smallest_snapshot: SeqNo::new(smallest).unwrap(),
             relocate: BTreeMap::new(),
             forced_blob_gc: false,
+            inline_blobs: false,
         };
         let cache = TableCache::new(fs.clone(), dir.to_path_buf(), 16, None);
         let blobs = BlobCache::new(fs.clone(), dir.to_path_buf(), 4);
@@ -899,13 +914,28 @@ mod tests {
         assert_eq!(keys(pick(&v, &gc_opts(0.5, 1.0), &p).unwrap()), [10, 20]);
         assert_eq!(keys(pick(&v, &gc_opts(0.1, 1.0), &p).unwrap()), [0u64; 0]);
         assert_eq!(keys(pick(&v, &gc_opts(1.0, 1.0), &p).unwrap()).len(), 5);
-        // Separation off: nothing is relocated (step 5 decides what happens
-        // to existing pointers then).
+        // Separation off: every file, whatever the cutoff, to be inlined.
         let off = Options {
             blob_value_threshold: None,
-            ..gc_opts(1.0, 0.0)
+            ..gc_opts(0.0, 0.0)
         };
-        assert!(pick(&v, &off, &p).unwrap().relocate.is_empty());
+        assert_eq!(keys(pick(&v, &off, &p).unwrap()), [10, 20, 30, 40, 50]);
+    }
+
+    #[test]
+    fn with_separation_off_a_table_with_pointers_is_not_moved_trivially() {
+        let mut v = Version::default();
+        v.blob_files.insert(5, blob_file(5, 0));
+        v.files[1] = vec![with_refs(file(11, 1000, "a", "c"), &[5])];
+        let p = CompactPointers::default();
+        let off = Options {
+            blob_value_threshold: None,
+            ..gc_opts(0.0, 1.0)
+        };
+        assert!(!pick(&v, &off, &p).unwrap().is_trivial_move());
+        assert!(pick(&v, &gc_opts(0.0, 1.0), &p).unwrap().is_trivial_move());
+        v.files[1] = vec![file(11, 1000, "a", "c")];
+        assert!(pick(&v, &off, &p).unwrap().is_trivial_move());
     }
 
     #[test]

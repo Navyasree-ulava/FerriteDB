@@ -101,15 +101,23 @@ pub struct Options {
     /// default) keeps every value in the tables. See `docs/KV-SEPARATION.md`.
     ///
     /// Blob files use a newer on-disk format: builds of FerriteDB from before
-    /// blob support refuse to open a database once it holds any. `Some(0)` is
-    /// rejected.
+    /// blob support refuse to open a database while it holds any. `Some(0)`
+    /// is rejected.
+    ///
+    /// The option can be changed between opens. With `None`, existing
+    /// pointers keep working and compactions put the values they read back
+    /// inline. Once no blob file is left, an older build can open the
+    /// database again (after one more open with this build). There is no way
+    /// to force this: pointers in the bottom level stay until a compaction
+    /// from above happens to overlap their table.
     pub blob_value_threshold: Option<usize>,
     /// Blob garbage collection: every compaction rewrites the values it
     /// keeps that live in the oldest this fraction of blob files (rounded
     /// down) into a new blob file, so that the old files can be deleted.
     /// 0 turns relocation off except for forced compactions; 1 rewrites
     /// every separated value a compaction touches. Must be within `0..=1`.
-    /// Only applies while `blob_value_threshold` is `Some`.
+    /// Only applies while `blob_value_threshold` is `Some`; with `None`,
+    /// every value a compaction reads goes back inline.
     pub blob_gc_age_cutoff: f64,
     /// Blob garbage collection: once the estimated garbage of one of the
     /// oldest blob files (those within `blob_gc_age_cutoff`, and at least

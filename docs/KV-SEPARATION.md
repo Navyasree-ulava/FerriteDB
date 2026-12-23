@@ -1,6 +1,6 @@
 # Key-value separation (Phase 5, target T2)
 
-Status: design, approved in outline. Values at or above a threshold move out
+Status: design, approved in outline; steps 1 to 5 are implemented. Values at or above a threshold move out
 of the LSM tree into **blob files** at flush time; the tree stores a small
 **value pointer** instead. Compaction then moves pointers, not values, which is
 where the T2 write-amplification win comes from (WiscKey; RocksDB's integrated
@@ -200,8 +200,10 @@ pointer it reads instead of relocating it. When the current version has no
 blob files left, the next edit writes `features = 0`, and the MANIFEST that the
 next open writes has no tag 6 or 8. Old builds can open the database from then
 on. Limits: the bottom level is never picked for compaction, so pointers there
-are never inlined, and draining fully needs a manual full compaction, which
-the engine does not have yet. Reads stay correct in every case.
+are inlined only if a compaction from the level above happens to overlap their
+table. Draining fully can need a manual full compaction, which the engine does
+not have yet. Nothing is forced while the option is off either, so a database
+that takes no writes does not drain at all. Reads stay correct in every case.
 
 ## Tests
 
@@ -287,6 +289,13 @@ the engine does not have yet. Reads stay correct in every case.
    off), `version_set.rs` (clear the feature bit), `ferritedb/src/lib.rs`,
    `ferritedb/tests/kill.rs`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`.
    **Sonnet**, with Opus reviewing the feature-bit change.
+   As built: while the threshold is `None`, `age_cutoff_files` returns every
+   blob file, and `separates` rejects every relocated value, so it goes back
+   inline. A size-picked compaction of a table with refs is not a trivial
+   move then. Forced picks stay off. `log_and_apply` clears the bit in the
+   edit that leaves no blob files (also with the option on; the next blob
+   file sets it again), and `recover` clears it for a version without any.
+   The kill test takes `FERRITE_KILL_BLOB=1`.
 6. **Benchmarks**: `bench/ferrite-bench/src/engines/ferritedb.rs` and
    `rocksdb.rs`, the CLI in `main.rs`, `docs/BENCHMARKING.md`,
    `bench-results/<date>-...md`, `docs/ROADMAP.md`. **Sonnet** for the

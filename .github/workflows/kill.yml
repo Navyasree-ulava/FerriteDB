@@ -18,6 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        # 1 runs the same loop with key-value separation on.
+        blob: ["0", "1"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -27,3 +29,4 @@ jobs:
       - run: cargo test -p ferritedb --release --test kill -- --ignored --nocapture
         env:
           FERRITE_KILL_ITERS: 500
+          FERRITE_KILL_BLOB: ${{ matrix.blob }}

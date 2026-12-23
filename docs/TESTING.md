@@ -276,18 +276,26 @@ ones returned.
 A process kill leaves the OS page cache intact, so this does not test power
 loss; that is what the `MemFs` crash tests are for.
 
-It is `#[ignore]`d, and runs nightly on Linux, Windows and macOS
-(`.github/workflows/kill.yml`, which can also be started by hand).
+With `FERRITE_KILL_BLOB=1` the same loop runs with key-value separation on:
+the threshold is 58 bytes and values are 18 to 97 bytes, so kills land on
+databases holding both inline values and value pointers, during flushes that
+write blob files and compactions that relocate values.
+
+It is `#[ignore]`d, and runs nightly on Linux, Windows and macOS, with
+separation off and on (`.github/workflows/kill.yml`, which can also be started
+by hand).
 
 ```sh
 cargo test -p ferritedb --release --test kill -- --ignored --nocapture
 FERRITE_KILL_ITERS=500 cargo test -p ferritedb --release --test kill -- --ignored --nocapture
+FERRITE_KILL_BLOB=1 FERRITE_KILL_ITERS=500 cargo test -p ferritedb --release --test kill -- --ignored --nocapture
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `FERRITE_KILL_ITERS` | 25 | children spawned and killed (about 0.3 s each) |
 | `FERRITE_KILL_SEED` | current time | seed for kill times and durability choices (decimal or `0x` hex); printed when the test fails |
+| `FERRITE_KILL_BLOB` | unset | `1` turns key-value separation on |
 
 When the test fails it keeps the database directory and prints its path. The
 seed does not fix the scheduler or the exact instruction a kill lands on, so a

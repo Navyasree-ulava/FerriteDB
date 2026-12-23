@@ -13,8 +13,9 @@
 //! * there are no unknown keys or wrong values;
 //! * what an earlier recovery returned is exactly what later ones return.
 //!
-//! Ignored by default. Environment variables: `FERRITE_KILL_ITERS` and
-//! `FERRITE_KILL_SEED`. See `docs/TESTING.md`.
+//! Ignored by default. Environment variables: `FERRITE_KILL_ITERS`,
+//! `FERRITE_KILL_SEED`, and `FERRITE_KILL_BLOB=1` to run with key-value
+//! separation on. See `docs/TESTING.md`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,10 @@ const TEST_NAME: &str = "acknowledged_writes_survive_process_kills";
 const CHILD_DIR: &str = "FERRITE_KILL_CHILD";
 const CHILD_ROUND: &str = "FERRITE_KILL_CHILD_ROUND";
 const CHILD_SEED: &str = "FERRITE_KILL_CHILD_SEED";
+
+/// With `FERRITE_KILL_BLOB=1`, values of at least this many bytes go to blob
+/// files. Values are 18 to 97 bytes, so both kinds are written.
+const BLOB_THRESHOLD: usize = 58;
 
 const THREADS: usize = 4;
 /// Children run against one directory before starting over with a fresh one.
@@ -47,7 +52,17 @@ fn options() -> Options {
     opts.target_file_size = 16 * 1024;
     opts.max_open_tables = 16;
     opts.block_cache_bytes = 64 * 1024;
+    if blobs_enabled() {
+        opts.blob_value_threshold = Some(BLOB_THRESHOLD);
+        // Relocate often, so kills also land in blob garbage collection.
+        opts.blob_gc_age_cutoff = 0.5;
+    }
     opts
+}
+
+/// Children inherit the variable from the parent.
+fn blobs_enabled() -> bool {
+    env_u64("FERRITE_KILL_BLOB").is_some_and(|v| v != 0)
 }
 
 /// splitmix64.
@@ -80,7 +95,17 @@ fn key(round: usize, thread: usize, i: usize, side: char) -> String {
 /// Derived from the key, so damaged or misplaced values are noticed.
 fn value(key: &str) -> Vec<u8> {
     let mut v = key.as_bytes().to_vec();
-    let pad = v.iter().map(|&b| b as usize).sum::<usize>() % 80;
+    let pad = if blobs_enabled() {
+        // Keys are nearly identical in shape, so their byte sum varies too
+        // little to cross the blob threshold; an FNV-1a hash spreads the
+        // lengths over the whole 0..80 range.
+        let h = v.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        (h >> 32) as usize % 80
+    } else {
+        v.iter().map(|&b| b as usize).sum::<usize>() % 80
+    };
     v.extend((0..pad).map(|j| b'A' + (j % 26) as u8));
     v
 }
@@ -183,8 +208,15 @@ impl Drop for FailureGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!(
-                "failed at iteration {}; re-run with FERRITE_KILL_SEED={} FERRITE_KILL_ITERS={}",
-                self.iteration, self.seed, self.iters
+                "failed at iteration {}; re-run with FERRITE_KILL_SEED={} FERRITE_KILL_ITERS={}{}",
+                self.iteration,
+                self.seed,
+                self.iters,
+                if blobs_enabled() {
+                    " FERRITE_KILL_BLOB=1"
+                } else {
+                    ""
+                }
             );
             if let Some(dir) = self.dir.take() {
                 eprintln!("database kept at {}", dir.keep().display());
@@ -213,6 +245,8 @@ fn parent() {
     // that round, which every later recovery must reproduce.
     let mut recovered: Vec<[usize; THREADS]> = Vec::new();
     let (mut acked, mut iters_with_acks, mut iters_with_compacted_data) = (0, 0, 0);
+    let mut iters_with_blob_files = 0;
+    let blobs = blobs_enabled();
 
     for iteration in 0..iters {
         guard.iteration = iteration;
@@ -254,6 +288,25 @@ fn parent() {
         recovered.push(found[round]);
         let stats = db.stats();
         iters_with_compacted_data += usize::from(stats.levels[1..].iter().any(|l| l.files > 0));
+        iters_with_blob_files += usize::from(stats.blob_files > 0);
+        if blobs {
+            // The scan above checked every value; both paths must be in it.
+            let lengths = || {
+                db.scan::<&[u8]>(..)
+                    .expect("scan")
+                    .map(|item| item.expect("scan item").1.len())
+            };
+            assert!(
+                iteration > 0 || acked < 500 || lengths().any(|n| n < BLOB_THRESHOLD),
+                "no value below the blob threshold"
+            );
+            assert!(
+                iteration > 0 || acked < 500 || lengths().any(|n| n >= BLOB_THRESHOLD),
+                "no value at or above the blob threshold"
+            );
+        } else {
+            assert_eq!(stats.blob_files, 0);
+        }
     }
 
     if let Some(dir) = guard.dir.take() {
@@ -261,7 +314,8 @@ fn parent() {
     }
     println!(
         "{iters} kills, {acked} acknowledged writes checked, {iters_with_acks} iterations with \
-         acknowledgements, {iters_with_compacted_data} with tables below L0, seed {seed}, {:.1?}",
+         acknowledgements, {iters_with_compacted_data} with tables below L0, \
+         {iters_with_blob_files} with blob files, seed {seed}, {:.1?}",
         started.elapsed()
     );
     assert!(
@@ -271,6 +325,10 @@ fn parent() {
     assert!(
         iters < 25 || iters_with_compacted_data > 0,
         "no recovered database had tables below L0: the workload is too small to compact"
+    );
+    assert!(
+        !blobs || iters < 25 || iters_with_blob_files > 0,
+        "FERRITE_KILL_BLOB is set, but no recovered database had blob files"
     );
 }
 
