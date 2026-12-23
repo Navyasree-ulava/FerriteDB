@@ -21,6 +21,10 @@ use crate::workload::Workload;
 /// Version 3 added `engine_stats`.
 pub const SCHEMA_VERSION: u32 = 3;
 
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// Everything measured in one run.
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -38,6 +42,10 @@ pub struct Report {
     pub key_size: usize,
     /// Value length in bytes.
     pub value_size: usize,
+    /// Fraction of each value that is repeating filler (`--compressibility`).
+    /// Omitted when 0.0, which is also what a report without the field means.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compressibility: f64,
     /// Maximum scan length.
     pub scan_len: usize,
     /// Durability requested for timed writes.
@@ -471,6 +479,7 @@ mod tests {
             ops: 1,
             key_size: 16,
             value_size: 1,
+            compressibility: 0.0,
             scan_len: 1,
             durability: Durability::Buffered,
             seed: 0,
@@ -500,6 +509,12 @@ mod tests {
         assert_eq!(value["schema_version"], 3);
         let back: EngineStats = serde_json::from_value(value["engine_stats"].clone()).unwrap();
         assert_eq!(back, stats);
+
+        assert!(value.get("compressibility").is_none());
+        report.compressibility = 0.25;
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["compressibility"], 0.25);
+        assert_eq!(value["schema_version"], 3);
 
         report.engine_stats = None;
         let value = serde_json::to_value(&report).unwrap();

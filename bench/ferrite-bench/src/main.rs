@@ -56,6 +56,11 @@ struct Cli {
     #[arg(long, default_value_t = 100)]
     value_size: usize,
 
+    /// Fraction (0.0 to 1.0) of each value that is a repeating filler, the
+    /// rest random. 0.0 gives incompressible values.
+    #[arg(long, default_value_t = 0.0)]
+    compressibility: f64,
+
     /// Durability for timed writes.
     #[arg(long, value_enum, default_value = "sync")]
     durability: Durability,
@@ -132,6 +137,7 @@ fn main() -> BenchResult<()> {
         num_keys: cli.num_keys,
         ops: cli.ops.unwrap_or(cli.num_keys),
         value_size: cli.value_size,
+        compressibility: cli.compressibility,
         durability: cli.durability,
         seed: cli.seed,
         threads: cli.threads,

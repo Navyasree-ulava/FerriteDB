@@ -176,6 +176,23 @@ be labeled as such.
 * **Correctness check:** `reads_found` must equal `reads_total` for workloads
   that only read preloaded keys. Otherwise the run is invalid.
 
+### Value compressibility
+
+By default values are random bytes, so they do not compress; that is the worst
+case for an engine that compresses blocks. `--compressibility F` (0.0 to 1.0,
+anything else is an error) makes the last `round(F * value_size)` bytes of every
+value a repeating 8-byte filler (`FerriteD`) and keeps the leading bytes random,
+in the spirit of db_bench's `compression_ratio`. The bytes depend only on
+`--seed`, `--value-size` and `F`, so every engine stores identical values. With
+the default 0.0 the values are byte-for-byte what earlier versions produced, so
+existing results stay comparable.
+
+The report records it as `compressibility` (omitted when 0.0; schema stays 3).
+`summarize.py` adds it to the column label and the group key only when it is
+non-zero, so old reports group as before and different compressibilities are
+never mixed. Note a filler tail compresses far better than real data; read F as
+a knob, not as a compression ratio.
+
 ### Large values (key-value separation)
 
 `bench/run-blobs.sh OUT.jsonl` runs the A/B for blob storage, one process per

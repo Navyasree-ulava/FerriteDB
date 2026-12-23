@@ -30,6 +30,8 @@ def label(r, with_opts=True):
         name += " (txn)"
     if r.get("settle"):
         name += " (settle)"
+    if r.get("compressibility"):
+        name += f" (compressibility={r['compressibility']})"
     for field in ("ferrite_opts", "rocksdb_opts") if with_opts else ():
         opts = r.get(field)
         if opts:
@@ -38,13 +40,14 @@ def label(r, with_opts=True):
 
 
 def group_key(r):
-    """Runs that measure the same workload; value size is part of it."""
+    """Runs that measure the same workload; value size and compressibility are part of it."""
     return (
         r["workload"],
         r["durability"],
         r["num_keys"],
         r.get("threads", 1),
         r.get("value_size"),
+        r.get("compressibility", 0.0),
     )
 
 

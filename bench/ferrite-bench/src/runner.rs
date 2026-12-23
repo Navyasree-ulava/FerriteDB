@@ -26,6 +26,9 @@ pub struct RunConfig {
     pub ops: u64,
     /// Value length in bytes.
     pub value_size: usize,
+    /// Fraction (0.0 to 1.0) of every value that is a repeating filler
+    /// instead of random bytes. 0.0 is fully incompressible.
+    pub compressibility: f64,
     /// Durability for timed writes.
     pub durability: Durability,
     /// Seed for the operation generator and value bytes.
@@ -50,23 +53,62 @@ pub struct RunConfig {
     pub keep_data: bool,
 }
 
-/// Random bytes that values are sliced from. Values are incompressible, the
-/// worst case for engines that compress; a compressibility knob comes later.
+/// The bytes that values are taken from.
+///
+/// With compressibility 0.0 (the default) the pool is random bytes and a value
+/// is a window at a random offset. This is the original construction and must
+/// not change, so old results stay comparable. Values are then incompressible,
+/// the worst case for engines that compress.
+///
+/// With compressibility `f` the pool is a list of whole values, each the
+/// leading `value_size - round(f * value_size)` random bytes followed by
+/// [`FILLER`] repeated to the end of the value. A value is one random record.
 struct ValuePool {
     bytes: Vec<u8>,
     value_size: usize,
+    /// Number of whole records; 0 selects the random-window layout.
+    records: usize,
 }
+
+/// Repeating tail of a compressible value.
+const FILLER: &[u8; 8] = b"FerriteD";
 
 impl ValuePool {
     const POOL_SIZE: usize = 1 << 20;
 
-    fn new(value_size: usize, seed: u64) -> Self {
-        let mut bytes = vec![0u8; Self::POOL_SIZE + value_size];
-        Rng::new(seed ^ 0x5eed_5eed).fill(&mut bytes);
-        ValuePool { bytes, value_size }
+    fn new(value_size: usize, seed: u64, compressibility: f64) -> Self {
+        if compressibility <= 0.0 {
+            let mut bytes = vec![0u8; Self::POOL_SIZE + value_size];
+            Rng::new(seed ^ 0x5eed_5eed).fill(&mut bytes);
+            return ValuePool {
+                bytes,
+                value_size,
+                records: 0,
+            };
+        }
+        let records = (Self::POOL_SIZE / value_size.max(1)).max(1);
+        let tail = ((compressibility * value_size as f64).round() as usize).min(value_size);
+        let head = value_size - tail;
+        let mut rng = Rng::new(seed ^ 0x5eed_5eed);
+        let mut bytes = vec![0u8; records * value_size];
+        for rec in bytes.chunks_mut(value_size.max(1)) {
+            rng.fill(&mut rec[..head]);
+            for (i, b) in rec[head..].iter_mut().enumerate() {
+                *b = FILLER[i % FILLER.len()];
+            }
+        }
+        ValuePool {
+            bytes,
+            value_size,
+            records,
+        }
     }
 
     fn get(&self, rng: &mut Rng) -> &[u8] {
+        if self.records > 0 {
+            let off = rng.below(self.records as u64) as usize * self.value_size;
+            return &self.bytes[off..off + self.value_size];
+        }
         let off = rng.below(Self::POOL_SIZE as u64) as usize;
         &self.bytes[off..off + self.value_size]
     }
@@ -201,6 +243,13 @@ fn run_with(
     if cfg.threads == 0 {
         return Err("threads must be > 0".into());
     }
+    if !(0.0..=1.0).contains(&cfg.compressibility) {
+        return Err(format!(
+            "--compressibility must be between 0.0 and 1.0, got {}",
+            cfg.compressibility
+        )
+        .into());
+    }
     if cfg.txn {
         if cfg.engine != "ferritedb" {
             return Err(format!(
@@ -223,7 +272,7 @@ fn run_with(
         .tempdir_in(&cfg.data_root)?;
 
     let engine: Box<dyn KvEngine> = open(dir.path())?;
-    let values = ValuePool::new(cfg.value_size, cfg.seed);
+    let values = ValuePool::new(cfg.value_size, cfg.seed, cfg.compressibility);
     let mut value_rng = Rng::new(cfg.seed.wrapping_add(1));
 
     let load_secs = if cfg.workload.needs_preload() {
@@ -362,6 +411,7 @@ fn run_with(
         ops,
         key_size: KEY_SIZE,
         value_size: cfg.value_size,
+        compressibility: cfg.compressibility,
         scan_len: cfg.scan_len,
         durability: cfg.durability,
         seed: cfg.seed,
@@ -396,6 +446,10 @@ fn run_with(
 mod tests {
     use super::*;
 
+    /// Hash of the first four default values (size 100, seed 42), recorded
+    /// from the default path, which is the pre-knob construction unchanged.
+    const PINNED_DEFAULT_HASH: u64 = 4108227466672928086;
+
     fn cfg(workload: Workload) -> RunConfig {
         RunConfig {
             engine: "btreemap".into(),
@@ -403,6 +457,7 @@ mod tests {
             num_keys: 2_000,
             ops: 2_000,
             value_size: 32,
+            compressibility: 0.0,
             durability: Durability::Buffered,
             seed: 7,
             threads: 1,
@@ -643,5 +698,75 @@ mod tests {
         let r = run(&cfg(Workload::Readrandom)).unwrap();
         assert_eq!(r.reads_total, 2_000);
         assert_eq!(r.reads_found, r.reads_total);
+    }
+
+    /// FNV-1a over bytes, to pin value contents without storing them.
+    fn hash(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn default_values_are_unchanged() {
+        let pool = ValuePool::new(100, 42, 0.0);
+        let mut rng = Rng::new(43);
+        let mut all = Vec::new();
+        for _ in 0..4 {
+            all.extend_from_slice(pool.get(&mut rng));
+        }
+        assert_eq!(hash(&all), PINNED_DEFAULT_HASH);
+    }
+
+    #[test]
+    fn requested_fraction_is_a_repeated_tail() {
+        let pool = ValuePool::new(100, 42, 0.25);
+        let mut rng = Rng::new(43);
+        let a = pool.get(&mut rng).to_vec();
+        let b = pool.get(&mut rng).to_vec();
+        for v in [&a, &b] {
+            assert_eq!(v.len(), 100);
+            for (i, &x) in v[75..].iter().enumerate() {
+                assert_eq!(x, FILLER[i % FILLER.len()]);
+            }
+            // The head is random: not all one repeating pattern.
+            assert!(v[..75].windows(2).any(|w| w[0] != w[1]));
+        }
+        assert_ne!(a[..75], b[..75]);
+        // Same seed, same bytes.
+        let again = ValuePool::new(100, 42, 0.25);
+        assert_eq!(again.get(&mut Rng::new(43)), &a[..]);
+        // 1.0 is all filler, and larger-than-pool values still work.
+        assert!(
+            ValuePool::new(10, 1, 1.0)
+                .get(&mut rng)
+                .iter()
+                .all(|&x| FILLER.contains(&x))
+        );
+        assert_eq!(ValuePool::new(3 << 20, 1, 0.5).get(&mut rng).len(), 3 << 20);
+    }
+
+    #[test]
+    fn compressibility_out_of_range_is_rejected() {
+        for bad in [-0.1, 1.5, f64::NAN] {
+            let c = RunConfig {
+                compressibility: bad,
+                ..cfg(Workload::Fillseq)
+            };
+            let err = run(&c).unwrap_err().to_string();
+            assert!(err.contains("--compressibility"), "{err}");
+        }
+    }
+
+    #[test]
+    fn compressibility_reaches_the_report() {
+        let c = RunConfig {
+            compressibility: 0.5,
+            ..cfg(Workload::Fillseq)
+        };
+        let v = serde_json::to_value(run(&c).unwrap()).unwrap();
+        assert_eq!(v["compressibility"], 0.5);
+        let v = serde_json::to_value(run(&cfg(Workload::Fillseq)).unwrap()).unwrap();
+        assert!(v.get("compressibility").is_none());
     }
 }
