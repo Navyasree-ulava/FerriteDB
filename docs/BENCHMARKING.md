@@ -249,6 +249,37 @@ Background flushes and compactions, including ones the preload triggered, run
 during the timed phase and are counted. A compaction or stall is added when its
 counter is updated, so work still in flight at the end may be missing.
 
+### Per-interval timeline
+
+`--interval-ms N` (off by default; 100 is the intended value) adds an optional
+`timeline` field to the report. Without the flag the report is byte-identical
+to before and `schema_version` stays 3. Each client thread buckets its
+operations by **completion** time since the timed phase was released, so a
+400 ms stop shows as empty intervals followed by one slow operation; threads'
+buckets are merged at the end. The arrays, one entry per interval:
+
+- `ops`: operations of any type completed; `write_p99_us`, `write_max_us`:
+  latency of the writes (and read-modify-writes) completed, 0 when none.
+- For FerriteDB only, from a sampler thread that reads the engine's stats once
+  per interval (cheap counters, never the write path): `l0_files` (at the
+  interval's end) and `stall_micros` (stall time accrued in the interval).
+  `imm_memtables` is reserved for the immutable memtable count, which the
+  engine does not expose publicly yet, so it is currently omitted. Other
+  engines get only the first three arrays.
+
+The last interval holds the operations that finish after the nominal end of the
+run, so a run is never cut off. View one run with
+
+```sh
+python -B bench/summarize.py --timeline bench-results/run.jsonl
+```
+
+which prints per-second summaries, the intervals where write p99 jumped to over
+five times its median or time was stalled, the number of empty intervals, the
+worst interval's ops against the median, and the total time stalled. Take
+timeline runs separately from throughput comparisons: a sampler thread is a
+small extra load.
+
 ## Rules for publishable results
 
 1. **Release build** (`--release`). Reports from debug builds are flagged and

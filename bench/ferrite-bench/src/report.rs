@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Durability;
 use crate::metrics::{IoWriteCounter, LatencySummary};
+use crate::timeline::Timeline;
 use crate::workload::Workload;
 
 /// Bumped whenever a field changes meaning, so old result files are not
@@ -101,6 +102,10 @@ pub struct Report {
     /// them (currently only FerriteDB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_stats: Option<EngineStats>,
+    /// Per-interval timeline (`--interval-ms`). Omitted without the flag, so
+    /// the schema stays 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<Timeline>,
     /// Host and build information.
     pub env: EnvInfo,
 }
@@ -502,6 +507,7 @@ mod tests {
             disk_bytes: 0,
             peak_rss_bytes: None,
             engine_stats: Some(stats.clone()),
+            timeline: None,
             env: EnvInfo::collect(),
         };
         let json = serde_json::to_string(&report).unwrap();
@@ -519,6 +525,21 @@ mod tests {
         report.engine_stats = None;
         let value = serde_json::to_value(&report).unwrap();
         assert!(value.get("engine_stats").is_none());
+        // The timeline field exists only when it was asked for.
+        assert!(value.get("timeline").is_none());
+        report.timeline = Some(Timeline {
+            interval_ms: 100,
+            ops: vec![1],
+            write_p99_us: vec![2],
+            write_max_us: vec![3],
+            l0_files: Vec::new(),
+            imm_memtables: Vec::new(),
+            stall_micros: Vec::new(),
+        });
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["timeline"]["interval_ms"], 100);
+        assert!(value["timeline"].get("l0_files").is_none());
+        assert_eq!(value["schema_version"], 3);
     }
 
     #[test]

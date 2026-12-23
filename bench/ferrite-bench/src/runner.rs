@@ -2,14 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::{Barrier, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::engines::{self, KvEngine};
 use crate::metrics::{self, LatencyRecorder};
 use crate::report::{EngineStats, EnvInfo, Report, SCHEMA_VERSION};
 use crate::rng::Rng;
+use crate::timeline::{IntervalRecorder, Sample, Timeline};
 use crate::workload::{KEY_SIZE, Op, OpGenerator, Workload, make_key, thread_seed};
 use crate::{BenchResult, Durability};
 
@@ -37,6 +38,8 @@ pub struct RunConfig {
     pub threads: usize,
     /// Maximum scan length.
     pub scan_len: usize,
+    /// Record a per-interval timeline with intervals of this many ms.
+    pub interval_ms: Option<u64>,
     /// Run read-modify-writes as transactions. FerriteDB and ycsb-f only.
     pub txn: bool,
     /// Wait for the engine's background work between the preload and the
@@ -130,6 +133,8 @@ struct Totals {
     reads_total: u64,
     user_bytes: u64,
     aborts: u64,
+    /// Per-interval buckets, with `--interval-ms`.
+    intervals: Option<IntervalRecorder>,
 }
 
 impl Totals {
@@ -142,7 +147,82 @@ impl Totals {
         self.reads_total += other.reads_total;
         self.user_bytes += other.user_bytes;
         self.aborts += other.aborts;
+        if let (Some(a), Some(b)) = (&mut self.intervals, &other.intervals) {
+            a.merge(b);
+        }
     }
+}
+
+/// Files an operation in the interval timeline, if there is one. The
+/// operation completed `ns` after `start`.
+#[inline]
+fn note(
+    intervals: &mut Option<IntervalRecorder>,
+    origin: Instant,
+    start: Instant,
+    ns: u64,
+    write: bool,
+) {
+    if let Some(iv) = intervals {
+        let done = start.saturating_duration_since(origin).as_nanos() as u64 + ns;
+        iv.record(done, write.then_some(ns));
+    }
+}
+
+/// Sets a flag when dropped, so the sampler stops even if a client panics.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Reads the engine's counters once per interval until `done`, starting when
+/// the timed phase is released. Returns the origin reading, then one per
+/// interval end, then a last one when `done` is set. Empty for engines
+/// without counters. Only reads cheap counters, so it never delays writers.
+fn sample_engine(
+    engine: &dyn KvEngine,
+    origin: &OnceLock<Instant>,
+    done: &AtomicBool,
+    interval: Duration,
+) -> Vec<Sample> {
+    let take = || {
+        engine.stats_snapshot().map(|s| Sample {
+            l0_files: s.files.first().copied().unwrap_or(0) as u64,
+            stall_micros: s.stall_micros,
+        })
+    };
+    let origin = loop {
+        if let Some(o) = origin.get() {
+            break *o;
+        }
+        if done.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let Some(first) = take() else {
+        return Vec::new();
+    };
+    let mut samples = vec![first];
+    for k in 1u32.. {
+        let target = origin + interval * k;
+        while !done.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if now >= target {
+                break;
+            }
+            std::thread::sleep((target - now).min(Duration::from_millis(5)));
+        }
+        let last = done.load(Ordering::Relaxed);
+        samples.extend(take());
+        if last {
+            break;
+        }
+    }
+    samples
 }
 
 /// One client thread's share of the timed phase.
@@ -161,6 +241,7 @@ impl Client {
         values: &ValuePool,
         txn: bool,
         failed: &AtomicBool,
+        origin: Instant,
     ) -> BenchResult<()> {
         // Counters live on this thread's stack while it runs, so threads do
         // not write to neighbouring `Client`s in the shared Vec.
@@ -175,7 +256,9 @@ impl Client {
                     make_key(id, &mut key);
                     let start = Instant::now();
                     let found = engine.get(&key)?.is_some();
-                    t.rec.read.record(start.elapsed().as_nanos() as u64);
+                    let ns = start.elapsed().as_nanos() as u64;
+                    t.rec.read.record(ns);
+                    note(&mut t.intervals, origin, start, ns, false);
                     t.reads_total += 1;
                     t.reads_found += u64::from(found);
                 }
@@ -184,14 +267,18 @@ impl Client {
                     let value = values.get(&mut self.value_rng);
                     let start = Instant::now();
                     engine.put(&key, value)?;
-                    t.rec.write.record(start.elapsed().as_nanos() as u64);
+                    let ns = start.elapsed().as_nanos() as u64;
+                    t.rec.write.record(ns);
+                    note(&mut t.intervals, origin, start, ns, true);
                     t.user_bytes += (KEY_SIZE + value.len()) as u64;
                 }
                 Op::Scan { start: from, len } => {
                     make_key(from, &mut key);
                     let start = Instant::now();
                     std::hint::black_box(engine.scan(&key, len)?);
-                    t.rec.scan.record(start.elapsed().as_nanos() as u64);
+                    let ns = start.elapsed().as_nanos() as u64;
+                    t.rec.scan.record(ns);
+                    note(&mut t.intervals, origin, start, ns, false);
                 }
                 // Without `txn` this is not atomic: another thread may write
                 // the key between the read and the write.
@@ -208,7 +295,9 @@ impl Client {
                         engine.put(&key, value)?;
                         found
                     };
-                    t.rec.rmw.record(start.elapsed().as_nanos() as u64);
+                    let ns = start.elapsed().as_nanos() as u64;
+                    t.rec.rmw.record(ns);
+                    note(&mut t.intervals, origin, start, ns, true);
                     t.reads_total += 1;
                     t.reads_found += u64::from(found);
                     t.user_bytes += (KEY_SIZE + value.len()) as u64;
@@ -249,6 +338,9 @@ fn run_with(
             cfg.compressibility
         )
         .into());
+    }
+    if cfg.interval_ms == Some(0) {
+        return Err("--interval-ms must be > 0".into());
     }
     if cfg.txn {
         if cfg.engine != "ferritedb" {
@@ -309,7 +401,10 @@ fn run_with(
             } else {
                 Rng::new(thread_seed(cfg.seed.wrapping_add(1), t, threads))
             },
-            totals: Totals::default(),
+            totals: Totals {
+                intervals: cfg.interval_ms.map(IntervalRecorder::new),
+                ..Totals::default()
+            },
         })
         .collect();
 
@@ -318,17 +413,26 @@ fn run_with(
     let io_before = metrics::io_write_bytes();
     let barrier = Barrier::new(threads);
     let failed = AtomicBool::new(false);
+    let origin = OnceLock::new();
     let timed = |client: &mut Client| -> BenchResult<(Instant, Instant)> {
         barrier.wait();
+        // One shared time zero for the timeline, set by the first thread out.
+        let zero = *origin.get_or_init(Instant::now);
         let start = Instant::now();
-        let result = client.run(engine.as_ref(), &values, cfg.txn, &failed);
+        let result = client.run(engine.as_ref(), &values, cfg.txn, &failed, zero);
         let end = Instant::now();
         if result.is_err() {
             failed.store(true, Ordering::Relaxed);
         }
         result.map(|()| (start, end))
     };
-    let spans = std::thread::scope(|scope| {
+    let done = AtomicBool::new(false);
+    let (spans, samples) = std::thread::scope(|scope| {
+        let guard = SetOnDrop(&done);
+        let sampler = cfg.interval_ms.map(|ms| {
+            let (engine, origin, done) = (engine.as_ref(), &origin, &done);
+            scope.spawn(move || sample_engine(engine, origin, done, Duration::from_millis(ms)))
+        });
         let (first, rest) = clients.split_first_mut().expect("threads > 0");
         let handles: Vec<_> = rest
             .iter_mut()
@@ -343,8 +447,13 @@ fn run_with(
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
             );
         }
-        spans.into_iter().collect::<BenchResult<Vec<_>>>()
-    })?;
+        drop(guard);
+        let samples = sampler
+            .map(|h| h.join().expect("sampler thread"))
+            .unwrap_or_default();
+        (spans.into_iter().collect::<BenchResult<Vec<_>>>(), samples)
+    });
+    let spans = spans?;
     // Before the final flush, which is not part of the timed phase.
     let engine_stats = stats_before
         .zip(engine.stats_snapshot())
@@ -355,7 +464,10 @@ fn run_with(
     let finished = spans.iter().map(|s| s.1).max().expect("threads > 0");
     let elapsed = finished.duration_since(released).as_secs_f64();
 
-    let mut totals = Totals::default();
+    let mut totals = Totals {
+        intervals: cfg.interval_ms.map(IntervalRecorder::new),
+        ..Totals::default()
+    };
     for client in &clients {
         totals.merge(&client.totals);
     }
@@ -365,7 +477,11 @@ fn run_with(
         reads_total,
         user_bytes,
         aborts,
+        intervals,
     } = totals;
+    let timeline = intervals
+        .zip(cfg.interval_ms)
+        .map(|(rec, ms)| Timeline::build(ms, &rec, &samples));
 
     let flush_start = Instant::now();
     engine.flush()?;
@@ -438,6 +554,7 @@ fn run_with(
         disk_bytes,
         peak_rss_bytes,
         engine_stats,
+        timeline,
         env: EnvInfo::collect(),
     })
 }
@@ -462,6 +579,7 @@ mod tests {
             seed: 7,
             threads: 1,
             scan_len: 10,
+            interval_ms: None,
             txn: false,
             settle: false,
             ferrite_opts: BTreeMap::new(),
@@ -498,6 +616,42 @@ mod tests {
             assert_eq!(timed, want, "{w:?}");
             assert_eq!(r.reads_found, r.reads_total, "{w:?}");
         }
+    }
+
+    #[test]
+    fn interval_timeline_end_to_end_on_btreemap() {
+        for threads in [1, 3] {
+            let c = RunConfig {
+                interval_ms: Some(1),
+                threads,
+                ..cfg(Workload::Fillrandom)
+            };
+            let r = run(&c).unwrap();
+            let t = r.timeline.expect("timeline requested");
+            assert_eq!(t.interval_ms, 1);
+            assert_eq!(t.ops.iter().sum::<u64>(), 2_000);
+            assert_eq!(t.ops.len(), t.write_p99_us.len());
+            assert_eq!(t.ops.len(), t.write_max_us.len());
+            // btreemap exposes no counters.
+            assert!(t.l0_files.is_empty() && t.stall_micros.is_empty());
+        }
+        let c = RunConfig {
+            engine: "ferritedb".into(),
+            interval_ms: Some(1),
+            ..cfg(Workload::Fillrandom)
+        };
+        let t = run(&c).unwrap().timeline.unwrap();
+        assert_eq!(t.l0_files.len(), t.ops.len());
+        assert_eq!(t.stall_micros.len(), t.ops.len());
+        let off = run(&cfg(Workload::Fillrandom)).unwrap();
+        assert!(off.timeline.is_none());
+        let v = serde_json::to_value(&off).unwrap();
+        assert!(v.get("timeline").is_none());
+        let zero = RunConfig {
+            interval_ms: Some(0),
+            ..cfg(Workload::Fillrandom)
+        };
+        assert!(run(&zero).is_err());
     }
 
     #[test]

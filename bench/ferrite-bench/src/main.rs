@@ -96,6 +96,12 @@ struct Cli {
     #[arg(long = "rocksdb-opt", value_name = "KEY=VALUE")]
     rocksdb_opts: Vec<String>,
 
+    /// Record a per-interval timeline of N-millisecond intervals (ops, write
+    /// p99 and max, and for FerriteDB L0 files and stall time) in the report.
+    /// Off by default; the report is unchanged without it.
+    #[arg(long, value_name = "N")]
+    interval_ms: Option<u64>,
+
     /// Maximum keys per scan.
     #[arg(long, default_value_t = 100)]
     scan_len: usize,
@@ -143,6 +149,7 @@ fn main() -> BenchResult<()> {
         threads: cli.threads,
         scan_len: cli.scan_len,
         txn: cli.txn,
+        interval_ms: cli.interval_ms,
         settle: cli.settle,
         ferrite_opts: engines::parse_ferrite_opts(&cli.ferrite_opts)?,
         rocksdb_opts: engines::parse_rocksdb_opts(&cli.rocksdb_opts)?,

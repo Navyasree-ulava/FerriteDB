@@ -50,8 +50,9 @@ pub trait KvEngine: Send + Sync {
     fn read_modify_write_txn(&self, _key: &[u8], _value: &[u8]) -> BenchResult<(bool, u64)> {
         Err("this engine adapter does not support transactions".into())
     }
-    /// The engine's internal counters now, if it exposes any. Never called
-    /// inside the timed window.
+    /// The engine's internal counters now, if it exposes any. Called outside
+    /// the timed window, and with `--interval-ms` also by a sampler thread
+    /// during it, so it must not block writers.
     fn stats_snapshot(&self) -> Option<EngineSnapshot> {
         None
     }

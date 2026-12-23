@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod report;
 pub mod rng;
 pub mod runner;
+pub mod timeline;
 pub mod workload;
 
 /// Error type for the harness. Engines have unrelated error types, so they

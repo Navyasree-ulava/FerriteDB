@@ -4,7 +4,7 @@ Runs with different client thread counts are separate configurations. Schema 1
 reports have no `threads` field; they were all single-threaded. Runs with
 --txn, --settle or --ferrite-opt get their own column per combination.
 
-Usage: python bench/summarize.py RESULTS.jsonl
+Usage: python -B bench/summarize.py RESULTS.jsonl
        python bench/summarize.py --paired RESULTS.jsonl
 
 --paired prints, for every configuration that has a baseline of the same
@@ -14,6 +14,11 @@ configuration is paired with the n-th run of its baseline, so results must
 come from one interleaved file (bench/run-blobs.sh). Ratios above 1 are
 better for throughput and worse for p99, disk and write amplification. Every
 row is printed, losses included.
+
+--timeline FILE [N] prints a compact text view of the per-interval timeline
+(`--interval-ms`) of one run: the Nth line of FILE that has one (default: the
+last), as per-second summaries, the intervals where write p99 or stall time
+spiked, and the total time stalled.
 """
 
 import json
@@ -105,6 +110,73 @@ def paired(path):
               + " | ".join(cells) + f" | {garbage_cell} | {rss} |")
 
 
+def timeline(path, which=-1):
+    """Prints one run's timeline. See the module docstring."""
+    runs = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            if r.get("timeline"):
+                runs.append(r)
+    if not runs:
+        sys.exit(f"{path}: no run with a timeline (run ferrite-bench with --interval-ms)")
+    r = runs[which]
+    t = r["timeline"]
+    ms = t["interval_ms"]
+    ops = t["ops"]
+    p99 = t["write_p99_us"]
+    mx = t["write_max_us"]
+    l0 = t.get("l0_files", [])
+    stall = t.get("stall_micros", [])
+    n = len(ops)
+    print(f"{label(r)} / {r['workload']}  threads={r.get('threads', 1)}  "
+          f"{n} intervals of {ms} ms  {r['throughput_ops_per_sec']:,.0f} ops/s")
+
+    per = max(1, round(1000 / ms))
+    cols = "sec | ops/s | write p99 us | write max us"
+    if l0:
+        cols += " | L0 max"
+    if stall:
+        cols += " | stall ms"
+    print("\n" + cols)
+    for s0 in range(0, n, per):
+        sl = slice(s0, s0 + per)
+        row = [f"{s0 * ms / 1000:g}", f"{sum(ops[sl]) * 1000 / (ms * len(ops[sl])):,.0f}",
+               f"{max(p99[sl]):,}", f"{max(mx[sl]):,}"]
+        if l0:
+            row.append(str(max(l0[sl])))
+        if stall:
+            row.append(f"{sum(stall[sl]) / 1000:,.1f}")
+        print(" | ".join(row))
+
+    positive = sorted(v for v in p99 if v)
+    p99_med = positive[len(positive) // 2] if positive else 0
+    spikes = [i for i in range(n)
+              if (p99_med and p99[i] > 5 * p99_med) or (stall and stall[i] > 0)]
+    print(f"\nSpikes: intervals with write p99 > 5x the median ({p99_med:,} us)"
+          + (" or any stall" if stall else ""))
+    for i in spikes[:30]:
+        extra = f"  stall {stall[i] / 1000:,.1f} ms" if stall else ""
+        extra += f"  L0 {l0[i]}" if l0 else ""
+        print(f"  t={i * ms / 1000:7.2f}s  ops {ops[i]:>7,}  p99 {p99[i]:>9,} us  "
+              f"max {mx[i]:>9,} us{extra}")
+    if len(spikes) > 30:
+        print(f"  ... and {len(spikes) - 30} more")
+    if not spikes:
+        print("  none")
+
+    empty = sum(1 for o in ops if o == 0)
+    med = sorted(ops)[n // 2]
+    print(f"\nEmpty intervals: {empty} of {n}.  "
+          f"Worst interval ops / median: {min(ops) / med if med else 0:.2f}.  "
+          f"Largest write p99: {max(p99):,} us.")
+    if stall:
+        print(f"Total time stalled: {sum(stall) / 1000:,.1f} ms "
+              f"({sum(stall) / 1e6 / r['elapsed_secs']:.1%} of the timed phase)")
+    else:
+        print("Total time stalled: not available for this engine")
+
+
 def main(path):
     runs = defaultdict(list)
     with open(path, encoding="utf-8") as f:
@@ -137,7 +209,9 @@ def main(path):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--paired":
+    if sys.argv[1] == "--timeline":
+        timeline(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else -1)
+    elif sys.argv[1] == "--paired":
         paired(sys.argv[2])
     else:
         main(sys.argv[1])
