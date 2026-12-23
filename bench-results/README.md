@@ -26,5 +26,7 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   and 0 on overwrites (not publishable).
 * [2026-12-23, Windows, NVMe](2026-12-23-windows-nvme-lz4.md): LZ4 block compression off against on, on
   random and half-compressible 1 KiB values (not publishable).
+* [2026-12-23, Windows, NVMe](2026-12-23-windows-nvme-write-delay-attempt.md): proportional write delay against the
+  fixed sleep. Not kept: p99 got worse and L0 backlog did not change.
 
 `python bench/summarize.py FILE.jsonl` prints the tables.

@@ -1,6 +1,10 @@
 # Smooth write latency (Phase 5, step D2, target T3)
 
-Status: design, not yet approved. Target T3 in the [roadmap](ROADMAP.md) is
+Status: commit 1 (timeline) is done. Commit 2 (proportional delay) was built
+and measured and **not kept**: it did not reduce the L0 backlog and made p99
+worse ([results](../bench-results/2026-12-23-windows-nvme-write-delay-attempt.md),
+branch `phase5-d2-delay`). The backlog is limited by compaction speed, so
+commit 3 (compact L0 first) is next. Target T3 in the [roadmap](ROADMAP.md) is
 p99/p99.9 write latency under sustained load, against RocksDB. This document
 says what goes wrong today, what to measure first, and what to change.
 
