@@ -103,7 +103,11 @@ slowdown when unused; transactions cost about 15% on YCSB F
   collection work, and scans of 1 KiB values are 39% slower
   ([results](../bench-results/README.md)). T2 is a comparison with RocksDB,
   which has not been run, so it is not claimed
-- Compaction rate limiting and prioritization → target T3
+- Compaction rate limiting and prioritization → target T3. Per-interval
+  timeline added. A proportional write delay and compacting L0 first were both
+  built and measured and dropped (they changed nothing, or made p99 worse): the
+  backlog is limited by compaction throughput. T3 is not claimed
+  ([design and outcome](WRITE-LATENCY.md))
 - Partitioned index and filters for large tables
 - Linux: direct I/O and io_uring for compaction and WAL, behind options
 
