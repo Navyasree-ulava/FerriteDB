@@ -6,8 +6,12 @@
 //!
 //! Options are RocksDB defaults plus LZ4 compression. Tuned configurations
 //! (bloom filters, larger block cache, BlobDB for large values) are separate,
-//! named configurations so results always say which one was used.
+//! named configurations so results always say which one was used. BlobDB is
+//! switched on with `--rocksdb-opt enable_blob_files=true min_blob_size=N`
+//! (blob GC is then on too, unless `enable_blob_gc=false`); the settings are
+//! recorded in the report as `rocksdb_opts`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch, WriteOptions};
@@ -23,10 +27,27 @@ pub(super) struct RocksDbEngine {
 }
 
 impl RocksDbEngine {
-    pub(super) fn open(dir: &Path, durability: Durability) -> BenchResult<Self> {
+    /// `overrides` come from `parse_rocksdb_opts`, so values are valid.
+    pub(super) fn open(
+        dir: &Path,
+        durability: Durability,
+        overrides: &BTreeMap<String, String>,
+    ) -> BenchResult<Self> {
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+        let get = |key: &str| overrides.get(key).map(String::as_str);
+        if get("enable_blob_files") == Some("true") {
+            opts.set_enable_blob_files(true);
+            // Without this BlobDB never reclaims old blob files.
+            opts.set_enable_blob_gc(get("enable_blob_gc") != Some("false"));
+        }
+        if let Some(v) = get("min_blob_size") {
+            opts.set_min_blob_size(v.parse()?);
+        }
+        if let Some(v) = get("blob_gc_age_cutoff") {
+            opts.set_blob_gc_age_cutoff(v.parse()?);
+        }
         let db = DB::open(&opts, dir.join("rocksdb"))?;
         let mut write_opts = WriteOptions::default();
         write_opts.set_sync(durability == Durability::Sync);

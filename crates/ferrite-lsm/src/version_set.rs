@@ -11,7 +11,7 @@
 //! A crash at any point leaves `CURRENT` naming a complete MANIFEST, whose
 //! replay (tolerating a torn final record) gives the last committed state.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -21,7 +21,19 @@ use ferrite_wal::{LogReader, LogWriter, RecoveryMode};
 
 use crate::NUM_LEVELS;
 use crate::filename::{CURRENT, FileKind};
-use crate::version_edit::{FileMetaData, VersionEdit};
+use crate::version_edit::{
+    BlobFileMetaData, FEATURE_BLOB_FILES, FileMetaData, KNOWN_FEATURES, VersionEdit,
+};
+
+/// A live blob file and the garbage estimated in it so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobFile {
+    /// What the edit that added the file recorded.
+    pub meta: BlobFileMetaData,
+    /// Estimated bytes of values no table can reach any more. Only chooses
+    /// what garbage collection rewrites; liveness uses `blob_refs`.
+    pub garbage_bytes: u64,
+}
 
 /// An immutable snapshot of the live files, shared by readers.
 #[derive(Debug, Default, Clone)]
@@ -29,11 +41,36 @@ pub struct Version {
     /// Files per level. L0 is ordered by file number (oldest first); later
     /// levels by smallest key.
     pub files: [Vec<Arc<FileMetaData>>; NUM_LEVELS],
+    /// Live blob files by number.
+    pub blob_files: BTreeMap<u64, BlobFile>,
 }
 
 impl Version {
     fn apply(&self, edit: &VersionEdit) -> Result<Version> {
+        if let Some(f) = edit.features {
+            check_known_features(f)?;
+        }
         let mut next = self.clone();
+        for b in &edit.new_blob_files {
+            let file = BlobFile {
+                meta: *b,
+                garbage_bytes: 0,
+            };
+            if next.blob_files.insert(b.number, file).is_some() {
+                return Err(Error::corruption(format!(
+                    "version edit adds blob file {} twice",
+                    b.number
+                )));
+            }
+        }
+        for &(number, bytes) in &edit.blob_garbage {
+            let file = next.blob_files.get_mut(&number).ok_or_else(|| {
+                Error::corruption(format!(
+                    "version edit adds garbage to unknown blob file {number}"
+                ))
+            })?;
+            file.garbage_bytes = file.garbage_bytes.saturating_add(bytes);
+        }
         for &(level, number) in &edit.deleted_files {
             let before = next.files[level].len();
             next.files[level].retain(|f| f.number != number);
@@ -45,6 +82,41 @@ impl Version {
         }
         for (level, f) in &edit.new_files {
             next.files[*level].push(Arc::new(f.clone()));
+        }
+        for &number in &edit.deleted_blob_files {
+            if next.blob_files.remove(&number).is_none() {
+                return Err(Error::corruption(format!(
+                    "version edit deletes unknown blob file {number}"
+                )));
+            }
+        }
+        // Tables already in `self` were checked when they were added, and a
+        // blob file they reference cannot be deleted (below), so only the
+        // new ones can dangle.
+        for (_, f) in &edit.new_files {
+            if let Some(r) = f
+                .blob_refs
+                .iter()
+                .find(|r| !next.blob_files.contains_key(r))
+            {
+                return Err(Error::corruption(format!(
+                    "table {} references unknown blob file {r}",
+                    f.number
+                )));
+            }
+        }
+        if !edit.deleted_blob_files.is_empty() {
+            let referenced = next
+                .files
+                .iter()
+                .flatten()
+                .flat_map(|f| f.blob_refs.iter())
+                .find(|r| edit.deleted_blob_files.contains(r));
+            if let Some(r) = referenced {
+                return Err(Error::corruption(format!(
+                    "version edit deletes blob file {r}, which a table still references"
+                )));
+            }
         }
         next.files[0].sort_by_key(|f| f.number);
         for (n, level) in next.files.iter_mut().enumerate().skip(1) {
@@ -66,6 +138,46 @@ impl Version {
     pub fn num_files(&self) -> usize {
         self.files.iter().map(Vec::len).sum()
     }
+
+    /// Blob files that no table references.
+    fn unreferenced_blob_files(&self) -> Vec<u64> {
+        if self.blob_files.is_empty() {
+            return Vec::new();
+        }
+        let referenced: HashSet<u64> = self
+            .files
+            .iter()
+            .flatten()
+            .flat_map(|f| f.blob_refs.iter().copied())
+            .collect();
+        self.blob_files
+            .keys()
+            .copied()
+            .filter(|n| !referenced.contains(n))
+            .collect()
+    }
+}
+
+fn check_known_features(features: u64) -> Result<()> {
+    let unknown = features & !KNOWN_FEATURES;
+    if unknown != 0 {
+        return Err(Error::unsupported(format!(
+            "the MANIFEST uses format features {unknown:#x} that this build does not know; \
+             open the database with the newer build that wrote it"
+        )));
+    }
+    Ok(())
+}
+
+/// A version holding blob files must carry the blob feature bit, so that the
+/// bit is durable whenever blob state is.
+fn check_features_cover(version: &Version, features: u64) -> Result<()> {
+    if !version.blob_files.is_empty() && features & FEATURE_BLOB_FILES == 0 {
+        return Err(Error::corruption(
+            "blob files are live but the blob feature bit is clear",
+        ));
+    }
+    Ok(())
 }
 
 /// Owns the current [`Version`] and the MANIFEST log.
@@ -79,6 +191,9 @@ pub struct VersionSet {
     next_file_number: u64,
     log_number: u64,
     last_sequence: SeqNo,
+    /// Feature bitmask in force (`FEATURE_*`); 0 for a database that holds
+    /// no blob files.
+    features: u64,
     manifest: LogWriter,
     manifest_number: u64,
 }
@@ -87,7 +202,7 @@ impl VersionSet {
     /// Creates the MANIFEST and CURRENT for a brand-new database.
     pub fn create(fs: Arc<dyn FileSystem>, dir: &Path) -> Result<VersionSet> {
         // The first manifest takes file number 1.
-        Self::install(fs, dir, Version::default(), 1, 0, SeqNo::ZERO)
+        Self::install(fs, dir, Version::default(), 1, 0, SeqNo::ZERO, 0)
     }
 
     /// Recovers state by replaying the MANIFEST named in CURRENT, then
@@ -99,12 +214,18 @@ impl VersionSet {
 
         let mut version = Version::default();
         let (mut next_file, mut log_number, mut last_seq) = (None, None, None);
+        let mut features = 0;
         while let Some(record) = reader.read_record()? {
             let edit = VersionEdit::decode(&record)?;
             version = version.apply(&edit)?;
             next_file = edit.next_file_number.or(next_file);
             log_number = edit.log_number.or(log_number);
             last_seq = edit.last_sequence.or(last_seq);
+            features = edit.features.unwrap_or(features);
+        }
+        check_features_cover(&version, features)?;
+        if version.blob_files.is_empty() {
+            features &= !FEATURE_BLOB_FILES;
         }
         let (Some(next_file), Some(log_number), Some(last_seq)) = (next_file, log_number, last_seq)
         else {
@@ -122,6 +243,7 @@ impl VersionSet {
             .filter_map(|name| match FileKind::parse(name)? {
                 FileKind::Wal(n)
                 | FileKind::Table(n)
+                | FileKind::Blob(n)
                 | FileKind::Manifest(n)
                 | FileKind::Temp(n) => Some(n),
                 FileKind::Current | FileKind::Lock => None,
@@ -129,7 +251,7 @@ impl VersionSet {
             .max()
             .unwrap_or(0);
         let next_file = next_file.max(highest_on_disk + 1);
-        Self::install(fs, dir, version, next_file, log_number, last_seq)
+        Self::install(fs, dir, version, next_file, log_number, last_seq, features)
     }
 
     /// Writes a new MANIFEST with a snapshot of the given state and points
@@ -141,21 +263,33 @@ impl VersionSet {
         mut next_file_number: u64,
         log_number: u64,
         last_sequence: SeqNo,
+        features: u64,
     ) -> Result<VersionSet> {
         let manifest_number = next_file_number;
         next_file_number += 1;
         let path = dir.join(FileKind::Manifest(manifest_number).file_name());
         let mut manifest = LogWriter::new(fs.create(&path)?);
+        // A database without features gets exactly the snapshot older
+        // builds wrote; one with blobs repeats the feature bit here.
         let snapshot = VersionEdit {
             log_number: Some(log_number),
             next_file_number: Some(next_file_number),
             last_sequence: Some(last_sequence),
+            features: (features != 0).then_some(features),
             deleted_files: Vec::new(),
             new_files: version
                 .files
                 .iter()
                 .enumerate()
                 .flat_map(|(level, files)| files.iter().map(move |f| (level, (**f).clone())))
+                .collect(),
+            new_blob_files: version.blob_files.values().map(|b| b.meta).collect(),
+            deleted_blob_files: Vec::new(),
+            blob_garbage: version
+                .blob_files
+                .values()
+                .filter(|b| b.garbage_bytes > 0)
+                .map(|b| (b.meta.number, b.garbage_bytes))
                 .collect(),
         };
         manifest.add_record(&snapshot.encode())?;
@@ -170,20 +304,49 @@ impl VersionSet {
             next_file_number,
             log_number,
             last_sequence,
+            features,
             manifest,
             manifest_number,
         })
     }
 
     /// Appends `edit` to the MANIFEST, syncs, then makes it current.
-    /// Missing bookkeeping fields are filled in from the in-memory state.
+    /// Missing bookkeeping fields are filled in from the in-memory state,
+    /// and the first edit that adds a blob file also sets the blob feature
+    /// bit, so both become durable in the same record. Blob files that the
+    /// edit leaves unreferenced are added to its deleted blob files, and an
+    /// edit that leaves no blob files at all clears the feature bit.
     pub fn log_and_apply(&mut self, mut edit: VersionEdit) -> Result<()> {
         if let Some(n) = edit.log_number {
             debug_assert!(n >= self.log_number, "log number must not go backwards");
         }
         edit.next_file_number = Some(self.next_file_number);
         edit.last_sequence = Some(edit.last_sequence.unwrap_or(self.last_sequence));
-        let next = self.current.apply(&edit)?;
+        if !edit.new_blob_files.is_empty() {
+            let have = edit.features.unwrap_or(self.features);
+            if have & FEATURE_BLOB_FILES == 0 {
+                edit.features = Some(have | FEATURE_BLOB_FILES);
+            }
+        }
+        let mut features = edit.features.unwrap_or(self.features);
+        let mut next = self.current.apply(&edit)?;
+        // A blob file whose last reference this edit removes is deleted by
+        // the same edit, so the MANIFEST never keeps a file nothing can read.
+        let unreferenced = next.unreferenced_blob_files();
+        if !unreferenced.is_empty() {
+            // Garbage counted in a file that goes away needs no record.
+            edit.blob_garbage.retain(|(n, _)| !unreferenced.contains(n));
+            edit.deleted_blob_files.extend(unreferenced);
+            next = self.current.apply(&edit)?;
+        }
+        check_features_cover(&next, features)?;
+        // With the last blob file gone, nothing needs a build that knows
+        // blobs. This MANIFEST still holds blob records; the one the next
+        // open installs will not, and older builds can read that one.
+        if next.blob_files.is_empty() && features & FEATURE_BLOB_FILES != 0 {
+            features &= !FEATURE_BLOB_FILES;
+            edit.features = Some(features);
+        }
         self.manifest.add_record(&edit.encode())?;
         self.manifest.sync()?;
         self.old.retain(|v| v.strong_count() > 0);
@@ -192,6 +355,7 @@ impl VersionSet {
         if let Some(n) = edit.log_number {
             self.log_number = n;
         }
+        self.features = features;
         self.last_sequence = edit
             .last_sequence
             .expect("set above")
@@ -221,14 +385,21 @@ impl VersionSet {
         self.last_sequence
     }
 
+    /// Feature bitmask in force (`FEATURE_*` in `version_edit`).
+    pub fn features(&self) -> u64 {
+        self.features
+    }
+
     /// Number of the MANIFEST in use.
     pub fn manifest_number(&self) -> u64 {
         self.manifest_number
     }
 
-    /// Numbers of every file still needed: tables of the current version and
-    /// of older ones that readers hold, and the active MANIFEST. (Live WALs
-    /// are decided by `log_number`.)
+    /// Numbers of every file still needed: tables and blob files of the
+    /// current version and of older ones that readers hold, and the active
+    /// MANIFEST. (Live WALs are decided by `log_number`.) A blob file that a
+    /// reachable table references is in that table's version, so the blob
+    /// sets cover every `blob_refs`.
     pub fn live_files(&self) -> HashSet<u64> {
         let mut live: HashSet<u64> = self
             .old
@@ -240,6 +411,7 @@ impl VersionSet {
                     .iter()
                     .flatten()
                     .map(|f| f.number)
+                    .chain(v.blob_files.keys().copied())
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -300,6 +472,7 @@ fn set_current(fs: &dyn FileSystem, dir: &Path, manifest_number: u64) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version_edit::legacy;
     use ferrite_core::fs::{CrashMode, MemFs};
     use ferrite_core::{InternalKey, ValueKind};
 
@@ -310,6 +483,7 @@ mod tests {
             file_size: 100 * number,
             smallest: k(b"a"),
             largest: k(b"z"),
+            blob_refs: Vec::new(),
         }
     }
 
@@ -385,6 +559,7 @@ mod tests {
                 file_size: 100,
                 smallest: k(smallest),
                 largest: k(largest),
+                blob_refs: Vec::new(),
             }
         };
         // Disjoint as internal keys, but both hold a version of "m".
@@ -428,5 +603,328 @@ mod tests {
             let err = VersionSet::recover(fs.clone(), &dir).unwrap_err();
             assert!(err.is_corruption(), "{contents:?}: {err}");
         }
+    }
+
+    fn blob(number: u64) -> BlobFileMetaData {
+        BlobFileMetaData {
+            number,
+            file_size: 1000 + number,
+            record_count: number,
+            value_bytes: 900 + number,
+        }
+    }
+
+    /// Adds a blob file and an L0 table that references it, in one edit.
+    fn add_blob_and_table(vs: &mut VersionSet) -> (u64, u64) {
+        let b = vs.new_file_number();
+        let t = vs.new_file_number();
+        vs.log_and_apply(VersionEdit {
+            new_files: vec![(
+                0,
+                FileMetaData {
+                    blob_refs: vec![b],
+                    ..meta(t)
+                },
+            )],
+            new_blob_files: vec![blob(b)],
+            ..VersionEdit::default()
+        })
+        .unwrap();
+        (b, t)
+    }
+
+    /// Every record of the MANIFEST that CURRENT names.
+    fn manifest_records(fs: &MemFs, dir: &Path) -> Vec<Vec<u8>> {
+        let name = read_current(fs, dir).unwrap();
+        let file = fs.open_sequential(&dir.join(name)).unwrap();
+        let mut reader = LogReader::new(file, RecoveryMode::AbsoluteConsistency);
+        let mut out = Vec::new();
+        while let Some(r) = reader.read_record().unwrap() {
+            out.push(r);
+        }
+        out
+    }
+
+    fn state(vs: &VersionSet) -> (Version, u64) {
+        ((*vs.current()).clone(), vs.features())
+    }
+
+    fn same_version(a: &Version, b: &Version) {
+        assert_eq!(a.files, b.files);
+        assert_eq!(a.blob_files, b.blob_files);
+    }
+
+    #[test]
+    fn databases_without_blobs_stay_readable_by_old_builds() {
+        let (fs, dir) = setup();
+        let mut vs = VersionSet::create(fs.clone(), &dir).unwrap();
+        let a = add_file(&mut vs, 10);
+        add_file(&mut vs, 20);
+        vs.log_and_apply(VersionEdit {
+            deleted_files: vec![(0, a)],
+            ..VersionEdit::default()
+        })
+        .unwrap();
+        assert_eq!(vs.features(), 0);
+        // Check the appended edits, then the snapshot a reopen writes.
+        for _ in 0..2 {
+            for r in manifest_records(&fs, &dir) {
+                let old = legacy::decode(&r).expect("an old build reads every record");
+                assert_eq!(legacy::encode(&old), r, "byte-identical to the old encoder");
+            }
+            drop(vs);
+            vs = VersionSet::recover(fs.clone(), &dir).unwrap();
+            assert_eq!(vs.features(), 0);
+        }
+    }
+
+    #[test]
+    fn blob_state_survives_reopen_and_manifest_rotation() {
+        let (fs, dir) = setup();
+        let mut vs = VersionSet::create(fs.clone(), &dir).unwrap();
+        add_file(&mut vs, 5);
+        let (b1, t1) = add_blob_and_table(&mut vs);
+        assert_eq!(
+            vs.features(),
+            FEATURE_BLOB_FILES,
+            "set with the first blob file"
+        );
+        let (b2, t2) = add_blob_and_table(&mut vs);
+        // A compaction-like edit: t1 and t2 become one L1 table that
+        // references both blob files, with some garbage recorded.
+        let t3 = vs.new_file_number();
+        vs.log_and_apply(VersionEdit {
+            deleted_files: vec![(0, t1), (0, t2)],
+            new_files: vec![(
+                1,
+                FileMetaData {
+                    blob_refs: vec![b1, b2],
+                    ..meta(t3)
+                },
+            )],
+            blob_garbage: vec![(b1, 300), (b2, 0), (b1, 50)],
+            ..VersionEdit::default()
+        })
+        .unwrap();
+        let (before, features) = state(&vs);
+        assert_eq!(before.blob_files[&b1].garbage_bytes, 350);
+        assert_eq!(before.blob_files[&b2].meta, blob(b2));
+        assert_eq!(before.files[1][0].blob_refs, vec![b1, b2]);
+        let live = vs.live_files();
+        assert!(live.contains(&b1) && live.contains(&b2));
+
+        // Each recover replays the MANIFEST and writes a new one holding a
+        // single snapshot record; doing it twice replays a snapshot.
+        for round in 0..2 {
+            let old_manifest = vs.manifest_number();
+            drop(vs);
+            vs = VersionSet::recover(fs.clone(), &dir).unwrap();
+            assert_ne!(vs.manifest_number(), old_manifest);
+            let (after, f) = state(&vs);
+            same_version(&after, &before);
+            assert_eq!(f, features, "round {round}");
+
+            let records = manifest_records(&fs, &dir);
+            assert_eq!(records.len(), 1);
+            let snap = VersionEdit::decode(&records[0]).unwrap();
+            assert_eq!(snap.features, Some(FEATURE_BLOB_FILES));
+            assert_eq!(
+                snap.blob_garbage,
+                vec![(b1, 350)],
+                "zero garbage is left out"
+            );
+            // An old build refuses the database instead of misreading it.
+            assert!(legacy::decode(&records[0]).unwrap_err().is_corruption());
+        }
+
+        // Crash-safety of the appended blob edits.
+        let (b4, _) = add_blob_and_table(&mut vs);
+        fs.crash(CrashMode::DropUnsynced);
+        let vs = VersionSet::recover(fs.clone(), &dir).unwrap();
+        assert!(vs.current().blob_files.contains_key(&b4));
+    }
+
+    #[test]
+    fn deleting_blob_files_follows_their_references() {
+        let (fs, dir) = setup();
+        let mut vs = VersionSet::create(fs.clone(), &dir).unwrap();
+        let (b1, t1) = add_blob_and_table(&mut vs);
+        let (b2, t2) = add_blob_and_table(&mut vs);
+        let held = vs.current();
+
+        // Still referenced by t1: refused, and nothing changes.
+        let err = vs
+            .log_and_apply(VersionEdit {
+                deleted_blob_files: vec![b1],
+                ..VersionEdit::default()
+            })
+            .unwrap_err();
+        assert!(err.is_corruption(), "{err}");
+        assert_eq!(vs.current().blob_files.len(), 2);
+
+        // The table and its blob file can go in the same edit.
+        vs.log_and_apply(VersionEdit {
+            deleted_files: vec![(0, t1)],
+            deleted_blob_files: vec![b1],
+            ..VersionEdit::default()
+        })
+        .unwrap();
+        // A reader still holding the old version keeps b1 live.
+        assert!(vs.live_files().contains(&b1));
+        drop(held);
+        assert!(!vs.live_files().contains(&b1));
+
+        // Removing the last reference deletes the blob file in the same
+        // edit, durably: it is gone after recovery too.
+        vs.log_and_apply(VersionEdit {
+            deleted_files: vec![(0, t2)],
+            ..VersionEdit::default()
+        })
+        .unwrap();
+        assert!(vs.current().blob_files.is_empty());
+        assert!(!vs.live_files().contains(&b2));
+        assert_eq!(vs.features(), 0, "cleared with the last blob file");
+        drop(vs);
+        let mut vs = VersionSet::recover(fs.clone(), &dir).unwrap();
+        assert_eq!(vs.features(), 0);
+        for r in manifest_records(&fs, &dir) {
+            legacy::decode(&r).unwrap();
+        }
+        assert!(vs.current().blob_files.is_empty());
+        // Deleting it again is refused.
+        let err = vs
+            .log_and_apply(VersionEdit {
+                deleted_blob_files: vec![b2],
+                ..VersionEdit::default()
+            })
+            .unwrap_err();
+        assert!(err.is_corruption(), "{err}");
+
+        // An explicit clear is accepted too, once no blob files are left.
+        vs.log_and_apply(VersionEdit {
+            features: Some(0),
+            ..VersionEdit::default()
+        })
+        .unwrap();
+        drop(vs);
+        let vs = VersionSet::recover(fs.clone(), &dir).unwrap();
+        assert_eq!(vs.features(), 0);
+        for r in manifest_records(&fs, &dir) {
+            legacy::decode(&r).unwrap();
+        }
+    }
+
+    #[test]
+    fn inconsistent_blob_edits_are_refused() {
+        let (fs, dir) = setup();
+        let mut vs = VersionSet::create(fs.clone(), &dir).unwrap();
+        let (b, _) = add_blob_and_table(&mut vs);
+        let edits = [
+            (
+                "dangling ref",
+                VersionEdit {
+                    new_files: vec![(
+                        0,
+                        FileMetaData {
+                            blob_refs: vec![b, 999],
+                            ..meta(50)
+                        },
+                    )],
+                    ..VersionEdit::default()
+                },
+            ),
+            (
+                "ref to a blob file deleted in the same edit",
+                VersionEdit {
+                    new_files: vec![(
+                        0,
+                        FileMetaData {
+                            blob_refs: vec![60],
+                            ..meta(61)
+                        },
+                    )],
+                    new_blob_files: vec![blob(60)],
+                    deleted_blob_files: vec![60],
+                    ..VersionEdit::default()
+                },
+            ),
+            (
+                "unknown blob file deleted",
+                VersionEdit {
+                    deleted_blob_files: vec![999],
+                    ..VersionEdit::default()
+                },
+            ),
+            (
+                "blob file added twice",
+                VersionEdit {
+                    new_blob_files: vec![blob(b)],
+                    ..VersionEdit::default()
+                },
+            ),
+            (
+                "garbage for an unknown blob file",
+                VersionEdit {
+                    blob_garbage: vec![(999, 1)],
+                    ..VersionEdit::default()
+                },
+            ),
+            (
+                "feature bit cleared while blob files are live",
+                VersionEdit {
+                    features: Some(0),
+                    ..VersionEdit::default()
+                },
+            ),
+        ];
+        let (before, features) = state(&vs);
+        for (what, edit) in edits {
+            let err = vs.log_and_apply(edit).unwrap_err();
+            assert!(err.is_corruption(), "{what}: {err}");
+            let (after, f) = state(&vs);
+            same_version(&after, &before);
+            assert_eq!(f, features, "{what}");
+        }
+        // None of them reached the MANIFEST.
+        drop(vs);
+        let vs = VersionSet::recover(fs.clone(), &dir).unwrap();
+        same_version(&vs.current(), &before);
+    }
+
+    #[test]
+    fn unknown_feature_bits_are_unsupported() {
+        let (fs, dir) = setup();
+        let mut vs = VersionSet::create(fs.clone(), &dir).unwrap();
+        let future = VersionEdit {
+            features: Some(FEATURE_BLOB_FILES | 0b100),
+            ..VersionEdit::default()
+        };
+        let err = vs.log_and_apply(future.clone()).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+
+        // As if a newer build had written it: recovery refuses, clearly.
+        vs.manifest.add_record(&future.encode()).unwrap();
+        vs.manifest.sync().unwrap();
+        drop(vs);
+        let err = VersionSet::recover(fs.clone(), &dir).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("0x4"), "{err}");
+    }
+
+    #[test]
+    fn blob_files_without_the_feature_bit_are_corruption() {
+        // Only a foreign or damaged MANIFEST can hold this: `log_and_apply`
+        // sets the bit itself.
+        let (fs, dir) = setup();
+        let mut vs = VersionSet::create(fs.clone(), &dir).unwrap();
+        let edit = VersionEdit {
+            new_blob_files: vec![blob(70)],
+            ..VersionEdit::default()
+        };
+        vs.manifest.add_record(&edit.encode()).unwrap();
+        vs.manifest.sync().unwrap();
+        drop(vs);
+        let err = VersionSet::recover(fs.clone(), &dir).unwrap_err();
+        assert!(err.is_corruption(), "{err}");
     }
 }

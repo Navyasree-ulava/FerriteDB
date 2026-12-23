@@ -8,3 +8,7 @@ perf.data*
 flamegraph*.svg
 .vscode/
 .idea/
+
+# Python bytecode from the bench scripts
+__pycache__/
+*.pyc

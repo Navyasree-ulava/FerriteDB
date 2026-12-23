@@ -92,7 +92,10 @@ slowdown when unused; transactions cost about 15% on YCSB F
 
 - Profile-driven allocation and CPU work (flamegraphs committed with results)
 - Hardware CRC32C; LZ4 block compression
-- Key-value separation (value log + GC) → target T2
+- Key-value separation (value log + GC) → target T2. Implemented behind
+  `Options::blob_value_threshold`, off by default, including garbage
+  collection and turning it off again ([design](KV-SEPARATION.md), with the
+  known limits). Not benchmarked yet, so T2 is not claimed
 - Compaction rate limiting and prioritization → target T3
 - Partitioned index and filters for large tables
 - Linux: direct I/O and io_uring for compaction and WAL, behind options

@@ -33,6 +33,11 @@ impl MemTable {
 
     /// Adds an entry. `seq` must be unique across the memtable's lifetime.
     pub fn add(&self, seq: SeqNo, kind: ValueKind, user_key: &[u8], value: &[u8]) {
+        debug_assert_ne!(
+            kind,
+            ValueKind::BlobIndex,
+            "memtables hold no value pointers"
+        );
         let trailer = pack_trailer(seq, kind).to_le_bytes();
         self.list.insert(user_key, &trailer, value);
     }
@@ -49,6 +54,7 @@ impl MemTable {
             Some(p) if p.user_key == user_key => match p.kind {
                 ValueKind::Put => Lookup::Found(cursor.value().to_vec()),
                 ValueKind::Delete => Lookup::Deleted,
+                ValueKind::BlobIndex => unreachable!("memtables hold no value pointers"),
             },
             _ => Lookup::NotFound,
         }

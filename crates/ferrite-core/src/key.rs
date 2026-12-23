@@ -64,7 +64,6 @@ impl fmt::Debug for SeqNo {
 /// What kind of entry an internal key refers to.
 ///
 /// The numeric values are part of the on-disk format and must never change.
-/// Planned additions (Phase 5): a value-pointer kind for key-value separation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
 pub enum ValueKind {
@@ -72,13 +71,17 @@ pub enum ValueKind {
     Delete = 0,
     /// A regular value.
     Put = 1,
+    /// A pointer to a value stored in a blob file (key-value separation).
+    /// Only tables hold this kind: the WAL and memtables never do.
+    BlobIndex = 2,
 }
 
 impl ValueKind {
     /// The kind used when building a seek key. It must be the numerically
     /// largest kind so that, for equal sequence numbers, the seek key sorts
-    /// before every real entry.
-    pub const SEEK: ValueKind = ValueKind::Put;
+    /// before every real entry. Seek keys are never stored, so this can move
+    /// to whichever kind is newest.
+    pub const SEEK: ValueKind = ValueKind::BlobIndex;
 }
 
 impl TryFrom<u8> for ValueKind {
@@ -88,6 +91,7 @@ impl TryFrom<u8> for ValueKind {
         match v {
             0 => Ok(ValueKind::Delete),
             1 => Ok(ValueKind::Put),
+            2 => Ok(ValueKind::BlobIndex),
             other => Err(other),
         }
     }
@@ -295,12 +299,20 @@ mod tests {
 
     #[test]
     fn trailer_roundtrip() {
-        for kind in [ValueKind::Delete, ValueKind::Put] {
+        for kind in [ValueKind::Delete, ValueKind::Put, ValueKind::BlobIndex] {
             for s in [SeqNo::ZERO, seq(42), SeqNo::MAX] {
                 assert_eq!(unpack_trailer(pack_trailer(s, kind)), Some((s, kind)));
             }
         }
         assert_eq!(unpack_trailer(0x07), None, "unknown kind");
+        let largest = [ValueKind::Delete, ValueKind::Put, ValueKind::BlobIndex]
+            .into_iter()
+            .max();
+        assert_eq!(
+            largest,
+            Some(ValueKind::SEEK),
+            "SEEK must be the largest kind"
+        );
     }
 
     #[test]

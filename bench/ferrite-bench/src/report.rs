@@ -57,6 +57,9 @@ pub struct Report {
     /// FerriteDB options overridden with `--ferrite-opt`. Omitted when empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub ferrite_opts: BTreeMap<String, String>,
+    /// RocksDB options overridden with `--rocksdb-opt`. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rocksdb_opts: BTreeMap<String, String>,
     /// Commits that failed with a conflict and were retried. Zero without
     /// `--txn`; reports from before the field existed had none.
     pub aborts: u64,
@@ -126,6 +129,16 @@ pub struct EngineSnapshot {
     pub follower_wait_nanos: u64,
     /// Nanoseconds leaders spent waiting for followers' memtable inserts.
     pub leader_latch_wait_nanos: u64,
+    /// Live blob files (a gauge, not a total).
+    pub blob_files: u64,
+    /// Bytes in live blob files (a gauge).
+    pub blob_bytes: u64,
+    /// Estimated unreferenced bytes in live blob files (a gauge).
+    pub blob_garbage_bytes: u64,
+    /// Blob file bytes written by flushes and garbage collection.
+    pub blob_bytes_written: u64,
+    /// Blob record bytes that compactions read back to rewrite them.
+    pub blob_bytes_relocated: u64,
 }
 
 /// What an engine's counters did during the timed phase. All fields are
@@ -164,6 +177,25 @@ pub struct EngineStats {
     pub follower_wait_nanos: u64,
     /// Nanoseconds leaders spent waiting for followers' memtable inserts.
     pub leader_latch_wait_nanos: u64,
+    /// Live blob files when the timed phase ended. Zero without
+    /// `blob_value_threshold`; absent in older reports.
+    #[serde(default)]
+    pub blob_files: u64,
+    /// Bytes in live blob files when the timed phase ended.
+    #[serde(default)]
+    pub blob_bytes: u64,
+    /// Estimated unreferenced bytes in live blob files when the timed phase
+    /// ended (garbage lags behind collection).
+    #[serde(default)]
+    pub blob_garbage_bytes: u64,
+    /// Blob file bytes written during the timed phase (flushes and garbage
+    /// collection).
+    #[serde(default)]
+    pub blob_bytes_written: u64,
+    /// Blob record bytes compactions read back to rewrite during the timed
+    /// phase.
+    #[serde(default)]
+    pub blob_bytes_relocated: u64,
 }
 
 impl EngineStats {
@@ -195,6 +227,15 @@ impl EngineStats {
             leader_latch_wait_nanos: end
                 .leader_latch_wait_nanos
                 .saturating_sub(start.leader_latch_wait_nanos),
+            blob_files: end.blob_files,
+            blob_bytes: end.blob_bytes,
+            blob_garbage_bytes: end.blob_garbage_bytes,
+            blob_bytes_written: end
+                .blob_bytes_written
+                .saturating_sub(start.blob_bytes_written),
+            blob_bytes_relocated: end
+                .blob_bytes_relocated
+                .saturating_sub(start.blob_bytes_relocated),
             files_start: start.files,
             files_end: end.files,
         }
@@ -297,6 +338,9 @@ impl Report {
         for (key, value) in &self.ferrite_opts {
             let _ = writeln!(s, "  ferrite-opt   {key}={value}");
         }
+        for (key, value) in &self.rocksdb_opts {
+            let _ = writeln!(s, "  rocksdb-opt   {key}={value}");
+        }
         if let Some(load) = self.load_secs {
             let _ = writeln!(s, "  preload       {load:.2} s (untimed)");
         }
@@ -365,6 +409,11 @@ mod tests {
             concurrent_insert_groups: 2,
             follower_wait_nanos: 100,
             leader_latch_wait_nanos: 40,
+            blob_files: 1,
+            blob_bytes: 1000,
+            blob_garbage_bytes: 10,
+            blob_bytes_written: 1000,
+            blob_bytes_relocated: 5,
         };
         let end = EngineSnapshot {
             block_cache_hits: 25,
@@ -381,6 +430,11 @@ mod tests {
             concurrent_insert_groups: 5,
             follower_wait_nanos: 900,
             leader_latch_wait_nanos: 45,
+            blob_files: 3,
+            blob_bytes: 5000,
+            blob_garbage_bytes: 700,
+            blob_bytes_written: 4500,
+            blob_bytes_relocated: 105,
         };
         let stats = EngineStats::between(start, end);
         assert_eq!(
@@ -401,6 +455,11 @@ mod tests {
                 concurrent_insert_groups: 3,
                 follower_wait_nanos: 800,
                 leader_latch_wait_nanos: 5,
+                blob_files: 3,
+                blob_bytes: 5000,
+                blob_garbage_bytes: 700,
+                blob_bytes_written: 3500,
+                blob_bytes_relocated: 100,
             }
         );
 
@@ -419,6 +478,7 @@ mod tests {
             txn: false,
             settle: false,
             ferrite_opts: BTreeMap::new(),
+            rocksdb_opts: BTreeMap::new(),
             aborts: 0,
             load_secs: None,
             elapsed_secs: 1.0,

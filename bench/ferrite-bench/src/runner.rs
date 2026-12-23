@@ -41,6 +41,8 @@ pub struct RunConfig {
     pub settle: bool,
     /// FerriteDB option overrides, from [`engines::parse_ferrite_opts`].
     pub ferrite_opts: BTreeMap<String, String>,
+    /// RocksDB option overrides, from [`engines::parse_rocksdb_opts`].
+    pub rocksdb_opts: BTreeMap<String, String>,
     /// Parent directory for the run's data directory. Should be on the disk
     /// being measured, never a tmpfs.
     pub data_root: PathBuf,
@@ -179,7 +181,13 @@ impl Client {
 /// Runs one benchmark and returns its report.
 pub fn run(cfg: &RunConfig) -> BenchResult<Report> {
     run_with(cfg, |dir| {
-        engines::open_with(&cfg.engine, dir, cfg.durability, &cfg.ferrite_opts)
+        engines::open_with(
+            &cfg.engine,
+            dir,
+            cfg.durability,
+            &cfg.ferrite_opts,
+            &cfg.rocksdb_opts,
+        )
     })
 }
 
@@ -361,6 +369,7 @@ fn run_with(
         txn: cfg.txn,
         settle: cfg.settle,
         ferrite_opts: cfg.ferrite_opts.clone(),
+        rocksdb_opts: cfg.rocksdb_opts.clone(),
         aborts,
         load_secs,
         elapsed_secs: elapsed,
@@ -401,6 +410,7 @@ mod tests {
             txn: false,
             settle: false,
             ferrite_opts: BTreeMap::new(),
+            rocksdb_opts: BTreeMap::new(),
             data_root: std::env::temp_dir().join("ferrite-bench-tests"),
             keep_data: false,
         }
@@ -516,6 +526,16 @@ mod tests {
         };
         let e = run(&c).unwrap_err().to_string();
         assert!(e.contains("ferritedb engine"), "{e}");
+    }
+
+    #[test]
+    fn rocksdb_opts_reject_other_engines() {
+        let c = RunConfig {
+            rocksdb_opts: BTreeMap::from([("enable_blob_files".into(), "true".into())]),
+            ..cfg(Workload::Readrandom)
+        };
+        let e = run(&c).unwrap_err().to_string();
+        assert!(e.contains("rocksdb engine"), "{e}");
     }
 
     #[test]

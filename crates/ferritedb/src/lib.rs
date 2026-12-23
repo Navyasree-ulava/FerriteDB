@@ -65,8 +65,26 @@
 //! # }
 //! ```
 //!
+//! Large values can be kept out of the LSM tree, in blob files, so that
+//! compactions move small pointers instead of the values. This is off by
+//! default; see [`Options::blob_value_threshold`], including what it means
+//! for opening the database with an older build:
+//!
+//! ```no_run
+//! use ferritedb::{Db, Options};
+//!
+//! # fn main() -> ferritedb::Result<()> {
+//! let mut options = Options::default();
+//! options.blob_value_threshold = Some(4096);
+//! let db = Db::open("path/to/db", options)?;
+//! db.put(b"large", vec![7; 1 << 20])?;
+//! println!("{} blob files", db.stats().blob_files);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! Status: Phases 0 to 4 are done (snapshots and optimistic transactions
-//! included). See `docs/ROADMAP.md`.
+//! included), and Phase 5 is in progress. See `docs/ROADMAP.md`.
 
 pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};

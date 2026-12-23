@@ -200,6 +200,8 @@ fn decode_entry(src: &[u8]) -> Result<(BatchEntry<'_>, usize)> {
             let (value, m) = decode_length_prefixed(&src[1 + n..]).ok_or_else(bad)?;
             Ok((BatchEntry::Put { key, value }, 1 + n + m))
         }
+        // Value pointers exist only in tables.
+        ValueKind::BlobIndex => Err(bad()),
     }
 }
 

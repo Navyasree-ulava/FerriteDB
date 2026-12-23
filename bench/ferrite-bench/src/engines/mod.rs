@@ -111,9 +111,49 @@ pub fn available() -> Vec<EngineInfo> {
     v
 }
 
+/// Parses `--rocksdb-opt key=value` arguments (rocksdb engine only; the
+/// adapter applies them). Values are returned in canonical form. Parsed here,
+/// not in the feature-gated adapter, so a bad option fails in every build.
+pub fn parse_rocksdb_opts(args: &[String]) -> BenchResult<BTreeMap<String, String>> {
+    let mut opts = BTreeMap::new();
+    for arg in args {
+        let (key, value) = arg
+            .split_once('=')
+            .ok_or_else(|| format!("--rocksdb-opt {arg:?}: expected key=value"))?;
+        let bad = |want: &str| format!("--rocksdb-opt {key}: expected {want}, got {value:?}");
+        let canonical = match key {
+            "enable_blob_files" | "enable_blob_gc" => value
+                .parse::<bool>()
+                .map_err(|_| bad("true or false"))?
+                .to_string(),
+            "min_blob_size" => value
+                .parse::<u64>()
+                .map_err(|_| bad("a number of bytes"))?
+                .to_string(),
+            "blob_gc_age_cutoff" => value
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                .ok_or_else(|| bad("a number from 0 to 1"))?
+                .to_string(),
+            _ => {
+                return Err(format!(
+                    "--rocksdb-opt: unknown key {key:?}; expected enable_blob_files, \
+                     min_blob_size, enable_blob_gc or blob_gc_age_cutoff"
+                )
+                .into());
+            }
+        };
+        if opts.insert(key.to_owned(), canonical).is_some() {
+            return Err(format!("--rocksdb-opt {key} was given more than once").into());
+        }
+    }
+    Ok(opts)
+}
+
 /// Opens engine `name` with its data in `dir` (an empty directory).
 pub fn open(name: &str, dir: &Path, durability: Durability) -> BenchResult<Box<dyn KvEngine>> {
-    open_with(name, dir, durability, &BTreeMap::new())
+    open_with(name, dir, durability, &BTreeMap::new(), &BTreeMap::new())
 }
 
 /// Like [`open`], with FerriteDB option overrides (see
@@ -123,7 +163,13 @@ pub fn open_with(
     dir: &Path,
     durability: Durability,
     ferrite_opts: &BTreeMap<String, String>,
+    rocksdb_opts: &BTreeMap<String, String>,
 ) -> BenchResult<Box<dyn KvEngine>> {
+    if name != "rocksdb" && !rocksdb_opts.is_empty() {
+        return Err(
+            format!("--rocksdb-opt is only supported by the rocksdb engine, not {name:?}").into(),
+        );
+    }
     if name != "ferritedb" && !ferrite_opts.is_empty() {
         return Err(format!(
             "--ferrite-opt is only supported by the ferritedb engine, not {name:?}"
@@ -148,7 +194,11 @@ pub fn open_with(
         #[cfg(feature = "sled")]
         "sled" => Ok(Box::new(sled::SledEngine::open(dir, durability)?)),
         #[cfg(feature = "rocksdb")]
-        "rocksdb" => Ok(Box::new(rocksdb::RocksDbEngine::open(dir, durability)?)),
+        "rocksdb" => Ok(Box::new(rocksdb::RocksDbEngine::open(
+            dir,
+            durability,
+            rocksdb_opts,
+        )?)),
         other => {
             let names: Vec<_> = available().iter().map(|e| e.name).collect();
             Err(format!("unknown or not compiled-in engine {other:?}; available: {names:?}").into())
@@ -185,6 +235,35 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let engine = open(info.name, dir.path(), Durability::Buffered).unwrap();
             conformance(engine.as_ref());
+        }
+    }
+
+    #[test]
+    fn rocksdb_opts_are_parsed_and_canonicalized() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            parse_rocksdb_opts(&args).map_err(|e| e.to_string())
+        };
+        let opts = parse(&[
+            "enable_blob_files=true",
+            "min_blob_size=0512",
+            "enable_blob_gc=false",
+            "blob_gc_age_cutoff=0.5",
+        ])
+        .unwrap();
+        assert_eq!(opts["min_blob_size"], "512");
+        assert_eq!(opts["enable_blob_files"], "true");
+        assert_eq!(opts["blob_gc_age_cutoff"], "0.5");
+        for (args, message) in [
+            (vec!["nope=1"], "unknown key"),
+            (vec!["min_blob_size"], "expected key=value"),
+            (vec!["min_blob_size=-1"], "a number of bytes"),
+            (vec!["enable_blob_files=1"], "true or false"),
+            (vec!["blob_gc_age_cutoff=2"], "a number from 0 to 1"),
+            (vec!["min_blob_size=1", "min_blob_size=2"], "more than once"),
+        ] {
+            let e = parse(&args).unwrap_err();
+            assert!(e.contains(message), "{args:?}: {e}");
         }
     }
 

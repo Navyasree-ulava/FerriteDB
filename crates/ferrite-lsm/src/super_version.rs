@@ -49,6 +49,21 @@
 //! [`Published::load_full`]. The test
 //! `a_guarded_read_keeps_its_files_through_compaction` checks this.
 //!
+//! The same argument covers blob files. A read follows a value pointer only
+//! from a table of the version it holds, and `live_files` counts every blob
+//! file in a reachable version's `blob_files`. Pointers never escape that
+//! set: a table's `blob_refs` lists every blob file its pointers name (flush
+//! writes one blob file and lists it; compaction lists the file of every
+//! pointer it copies; trivial moves and MANIFEST snapshots copy the list),
+//! and `Version::apply` refuses a table whose refs are not in `blob_files`
+//! and the deletion of a blob file that a table still references. A blob
+//! file that loses its last reference leaves the *current* version in that
+//! same edit, but stays in the older versions readers hold, so it is deleted
+//! only after the last of them is gone. For the same reason `BlobCache` can
+//! never re-open a file after cleanup has evicted it: no reader can still
+//! name it. `blob_tests::readers_keep_blob_files_through_compaction` checks
+//! this with an iterator.
+//!
 //! # Model checking
 //!
 //! Under `cfg(loom)` the `ArcSwap` is replaced by a `loom` `RwLock<Arc<_>>`

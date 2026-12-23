@@ -67,12 +67,41 @@ fn set_option(options: &mut Options, key: &str, value: &str) -> BenchResult<Stri
             };
             Ok(value.to_owned())
         }
+        "blob_value_threshold" => {
+            let v: usize = value
+                .parse()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| bad("a positive number of bytes"))?;
+            options.blob_value_threshold = Some(v);
+            Ok(v.to_string())
+        }
+        "blob_gc_age_cutoff" => {
+            let v = parse_fraction(value).ok_or_else(|| bad("a number from 0 to 1"))?;
+            options.blob_gc_age_cutoff = v;
+            Ok(v.to_string())
+        }
+        "blob_gc_force_threshold" => {
+            let v = parse_fraction(value).ok_or_else(|| bad("a number from 0 to 1"))?;
+            options.blob_gc_force_threshold = v;
+            Ok(v.to_string())
+        }
         _ => Err(format!(
             "--ferrite-opt: unknown key {key:?}; expected concurrent_memtable_writes, \
-             block_cache_bytes, write_buffer_size or compression"
+             block_cache_bytes, write_buffer_size, compression, blob_value_threshold, \
+             blob_gc_age_cutoff or blob_gc_force_threshold"
         )
         .into()),
     }
+}
+
+/// A finite number in `0..=1` (what `Options::validate` accepts; see
+/// `crates/ferrite-lsm/src/options.rs`).
+fn parse_fraction(value: &str) -> Option<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
 }
 
 pub(super) struct FerriteEngine {
@@ -179,6 +208,11 @@ impl KvEngine for FerriteEngine {
             concurrent_insert_groups: stats.concurrent_insert_groups,
             follower_wait_nanos: stats.follower_wait_nanos,
             leader_latch_wait_nanos: stats.leader_latch_wait_nanos,
+            blob_files: stats.blob_files as u64,
+            blob_bytes: stats.blob_bytes,
+            blob_garbage_bytes: stats.blob_garbage_bytes,
+            blob_bytes_written: stats.blob_bytes_written,
+            blob_bytes_relocated: stats.blob_bytes_relocated,
         })
     }
 
@@ -206,6 +240,9 @@ mod tests {
             "concurrent_memtable_writes=false",
             "block_cache_bytes=0",
             "compression=lz4",
+            "blob_value_threshold=0512",
+            "blob_gc_age_cutoff=0.5",
+            "blob_gc_force_threshold=1",
         ])
         .unwrap();
         let mut options = Options::default();
@@ -217,6 +254,10 @@ mod tests {
         assert!(!options.concurrent_memtable_writes);
         assert_eq!(options.block_cache_bytes, 0);
         assert_eq!(options.compression, CompressionType::Lz4);
+        assert_eq!(options.blob_value_threshold, Some(512));
+        assert_eq!(opts["blob_value_threshold"], "512");
+        assert_eq!(options.blob_gc_age_cutoff, 0.5);
+        assert_eq!(options.blob_gc_force_threshold, 1.0);
 
         for (args, message) in [
             (vec!["nope=1"], "unknown key"),
@@ -225,6 +266,10 @@ mod tests {
             (vec!["write_buffer_size=0"], "a positive number"),
             (vec!["concurrent_memtable_writes=1"], "true or false"),
             (vec!["compression=zstd"], "none or lz4"),
+            (vec!["blob_value_threshold=0"], "a positive number"),
+            (vec!["blob_value_threshold=big"], "a positive number"),
+            (vec!["blob_gc_age_cutoff=1.5"], "a number from 0 to 1"),
+            (vec!["blob_gc_force_threshold=nan"], "a number from 0 to 1"),
             (
                 vec!["block_cache_bytes=1", "block_cache_bytes=2"],
                 "more than once",

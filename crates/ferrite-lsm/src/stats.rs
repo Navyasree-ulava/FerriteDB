@@ -68,13 +68,33 @@ pub struct Stats {
     /// Sequence number of the oldest live snapshot. Compaction keeps every
     /// version a read at it can see.
     pub oldest_snapshot: Option<u64>,
+    /// Live blob files (key-value separation).
+    pub blob_files: usize,
+    /// Bytes in those files, garbage included.
+    pub blob_bytes: u64,
+    /// Estimated bytes of `blob_bytes` that no table references any more.
+    pub blob_garbage_bytes: u64,
+    /// Blob file bytes written by flushes and by garbage collection.
+    pub blob_bytes_written: u64,
+    /// Blob record bytes that compactions read back to rewrite them into
+    /// new blob files (or into tables, if now below the threshold).
+    pub blob_bytes_relocated: u64,
+    /// Compactions picked only to collect blob garbage
+    /// (`Options::blob_gc_force_threshold`).
+    pub blob_gc_compactions: u64,
+    /// Values that point lookups read from blob files. Scans are not
+    /// counted.
+    pub blob_reads: u64,
 }
 
 impl Stats {
-    /// Bytes written to logs and tables per byte of user data.
+    /// Bytes written to logs, tables and blob files per byte of user data.
     pub fn write_amplification(&self) -> Option<f64> {
         let tables: u64 = self.levels.iter().map(|l| l.bytes_written).sum();
-        ratio(self.wal_bytes_written + tables, self.user_bytes_written)
+        ratio(
+            self.wal_bytes_written + tables + self.blob_bytes_written,
+            self.user_bytes_written,
+        )
     }
 
     /// Tables searched per point lookup. Lookups answered by a memtable count
@@ -121,6 +141,10 @@ pub(crate) struct Counters {
     pub(crate) concurrent_insert_groups: AtomicU64,
     pub(crate) follower_wait_nanos: AtomicU64,
     pub(crate) leader_latch_wait_nanos: AtomicU64,
+    pub(crate) blob_bytes_written: AtomicU64,
+    pub(crate) blob_bytes_relocated: AtomicU64,
+    pub(crate) blob_gc_compactions: AtomicU64,
+    pub(crate) blob_reads: AtomicU64,
 }
 
 /// Adds to a counter. They are independent tallies, so order does not matter.
@@ -159,6 +183,13 @@ impl Counters {
             leader_latch_wait_nanos: load(&self.leader_latch_wait_nanos),
             live_snapshots: snapshots.0,
             oldest_snapshot: snapshots.1,
+            blob_files: version.blob_files.len(),
+            blob_bytes: version.blob_files.values().map(|b| b.meta.file_size).sum(),
+            blob_garbage_bytes: version.blob_files.values().map(|b| b.garbage_bytes).sum(),
+            blob_bytes_written: load(&self.blob_bytes_written),
+            blob_bytes_relocated: load(&self.blob_bytes_relocated),
+            blob_gc_compactions: load(&self.blob_gc_compactions),
+            blob_reads: load(&self.blob_reads),
         }
     }
 }

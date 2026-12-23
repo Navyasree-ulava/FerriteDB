@@ -109,6 +109,7 @@ proptest! {
                 Some((k, v)) => match k.parsed().kind {
                     ValueKind::Put => Lookup::Found(v.clone()),
                     ValueKind::Delete => Lookup::Deleted,
+                    ValueKind::BlobIndex => unreachable!("memtables hold no blob pointers"),
                 },
             };
             prop_assert_eq!(m.get(&probe, SeqNo::MAX), expected_lookup);

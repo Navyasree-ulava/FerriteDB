@@ -65,8 +65,10 @@ impl Fixture {
             &self.opts,
             &mem,
             self.next_file,
+            None,
         )
-        .unwrap();
+        .unwrap()
+        .table;
         self.next_file += 1;
         let mut version = Version::clone(&self.sv.version);
         version.files[level].push(Arc::new(meta));
