@@ -132,6 +132,29 @@ fn table_roundtrip_with_many_blocks() {
 }
 
 #[test]
+fn key_anchors_cover_the_table_in_similar_runs() {
+    let fs = MemFs::new();
+    let entries = entries(1000);
+    let table = build_table(&fs, &entries, 128);
+    let all = table.key_anchors(usize::MAX).unwrap();
+    assert!(all.len() > 100, "one per block: {}", all.len());
+    let bytes = |a: &[(Vec<u8>, u64)]| a.iter().map(|a| a.1).sum::<u64>();
+    for max in [0, 1, 7, 50] {
+        let some = table.key_anchors(max).unwrap();
+        assert!(!some.is_empty() && some.len() <= max + 1, "{max}");
+        assert!(some.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(some.last().unwrap().0, entries.last().unwrap().0);
+        assert_eq!(bytes(&some), bytes(&all));
+    }
+    assert!(
+        build_table(&fs, &[], 128)
+            .key_anchors(4)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn empty_table() {
     let fs = MemFs::new();
     let table = build_table(&fs, &[], 4096);

@@ -7,7 +7,8 @@ branch `phase5-d2-delay`). Commit 3 (compact L0 first) was built and measured
 and **not kept either**: no change at all
 ([results](../bench-results/2026-12-23-windows-nvme-l0-first-attempt.md), branch
 `phase5-d2-l0`). The backlog is limited by compaction throughput, so the next
-idea would be more compaction parallelism, which is new scope and not started. Target T3 in the [roadmap](ROADMAP.md) is
+step is [subcompactions](SUBCOMPACTION.md): implemented, off by default, not
+measured yet. Target T3 in the [roadmap](ROADMAP.md) is
 p99/p99.9 write latency under sustained load, against RocksDB. This document
 says what goes wrong today, what to measure first, and what to change.
 

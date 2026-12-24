@@ -82,6 +82,13 @@ pub struct Options {
     pub level_size_multiplier: u64,
     /// Size at which compaction starts a new output file, in bytes.
     pub target_file_size: u64,
+    /// Most key ranges that one compaction is split into, each merged on its
+    /// own thread (the compaction thread is one of them). The ranges are
+    /// installed together, so this changes speed, not results. A compaction
+    /// is given at most one range per `target_file_size` of input. 1, the
+    /// default, never splits and starts no threads; 0 is treated as 1. See
+    /// `docs/SUBCOMPACTION.md`.
+    pub max_subcompactions: usize,
     /// Most SSTables kept open between reads.
     pub max_open_tables: usize,
     /// How WAL damage is handled when recovering.
@@ -187,6 +194,7 @@ impl Default for Options {
             max_bytes_for_level_base: 256 * 1024 * 1024,
             level_size_multiplier: 10,
             target_file_size: 32 * 1024 * 1024,
+            max_subcompactions: 1,
             max_open_tables: 500,
             wal_recovery_mode: RecoveryMode::default(),
             concurrent_memtable_writes: true,

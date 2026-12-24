@@ -131,6 +131,32 @@ impl Table {
         Ok(None)
     }
 
+    /// Splits the data into at most about `max` runs of whole blocks of
+    /// similar size, from the index alone. Each is given as its last internal
+    /// key and its stored bytes, in key order.
+    pub fn key_anchors(&self, max: usize) -> Result<Vec<(Vec<u8>, u64)>> {
+        let run = (self.data_end / max.max(1) as u64).max(1);
+        let mut index = BlockIter::new(Arc::clone(&self.index));
+        index.seek_to_first();
+        let (mut anchors, mut bytes, mut last_key) = (Vec::new(), 0u64, Vec::new());
+        while index.valid() {
+            let handle = decode_handle(index.value(), self.file_number)?;
+            bytes = bytes.saturating_add(handle.size);
+            last_key.clear();
+            last_key.extend_from_slice(index.key());
+            if bytes >= run {
+                anchors.push((last_key.clone(), bytes));
+                bytes = 0;
+            }
+            index.next();
+        }
+        index.status()?;
+        if bytes > 0 {
+            anchors.push((last_key, bytes));
+        }
+        Ok(anchors)
+    }
+
     /// A two-level iterator over every entry.
     pub fn iter(self: &Arc<Self>) -> TableIter {
         self.iter_with(true)

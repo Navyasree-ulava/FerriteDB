@@ -85,8 +85,8 @@ struct Cli {
 
     /// Override a FerriteDB option, as key=value (repeatable). Keys:
     /// concurrent_memtable_writes, block_cache_bytes, write_buffer_size,
-    /// compression, blob_value_threshold, blob_gc_age_cutoff,
-    /// blob_gc_force_threshold.
+    /// max_subcompactions, compression, blob_value_threshold,
+    /// blob_gc_age_cutoff, blob_gc_force_threshold.
     #[arg(long = "ferrite-opt", value_name = "KEY=VALUE")]
     ferrite_opts: Vec<String>,
 

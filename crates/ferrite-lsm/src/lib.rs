@@ -55,6 +55,8 @@ mod si_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
+mod subcompaction_tests;
+#[cfg(test)]
 mod txn_tests;
 
 pub use batch::{BatchEntry, WriteBatch};

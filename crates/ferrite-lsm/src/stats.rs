@@ -63,6 +63,10 @@ pub struct Stats {
     /// Nanoseconds leaders spent waiting for their followers' concurrent
     /// memtable inserts to finish, after doing their own.
     pub leader_latch_wait_nanos: u64,
+    /// Key ranges merged in parallel by compactions that were split
+    /// (`Options::max_subcompactions`). Compactions that were not split count
+    /// nothing.
+    pub subcompactions: u64,
     /// Snapshots alive now (clones count separately).
     pub live_snapshots: usize,
     /// Sequence number of the oldest live snapshot. Compaction keeps every
@@ -141,6 +145,7 @@ pub(crate) struct Counters {
     pub(crate) concurrent_insert_groups: AtomicU64,
     pub(crate) follower_wait_nanos: AtomicU64,
     pub(crate) leader_latch_wait_nanos: AtomicU64,
+    pub(crate) subcompactions: AtomicU64,
     pub(crate) blob_bytes_written: AtomicU64,
     pub(crate) blob_bytes_relocated: AtomicU64,
     pub(crate) blob_gc_compactions: AtomicU64,
@@ -181,6 +186,7 @@ impl Counters {
             concurrent_insert_groups: load(&self.concurrent_insert_groups),
             follower_wait_nanos: load(&self.follower_wait_nanos),
             leader_latch_wait_nanos: load(&self.leader_latch_wait_nanos),
+            subcompactions: load(&self.subcompactions),
             live_snapshots: snapshots.0,
             oldest_snapshot: snapshots.1,
             blob_files: version.blob_files.len(),

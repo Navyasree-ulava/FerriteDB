@@ -14,8 +14,9 @@
 //! * what an earlier recovery returned is exactly what later ones return.
 //!
 //! Ignored by default. Environment variables: `FERRITE_KILL_ITERS`,
-//! `FERRITE_KILL_SEED`, and `FERRITE_KILL_BLOB=1` to run with key-value
-//! separation on. See `docs/TESTING.md`.
+//! `FERRITE_KILL_SEED`, `FERRITE_KILL_BLOB=1` to run with key-value
+//! separation on, and `FERRITE_KILL_SUBCOMPACTIONS=n` to split compactions
+//! into up to `n` parallel key ranges. See `docs/TESTING.md`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -52,6 +53,7 @@ fn options() -> Options {
     opts.target_file_size = 16 * 1024;
     opts.max_open_tables = 16;
     opts.block_cache_bytes = 64 * 1024;
+    opts.max_subcompactions = subcompactions();
     if blobs_enabled() {
         opts.blob_value_threshold = Some(BLOB_THRESHOLD);
         // Relocate often, so kills also land in blob garbage collection.
@@ -63,6 +65,11 @@ fn options() -> Options {
 /// Children inherit the variable from the parent.
 fn blobs_enabled() -> bool {
     env_u64("FERRITE_KILL_BLOB").is_some_and(|v| v != 0)
+}
+
+/// Also inherited; 1, no splitting, if unset.
+fn subcompactions() -> usize {
+    env_u64("FERRITE_KILL_SUBCOMPACTIONS").unwrap_or(1) as usize
 }
 
 /// splitmix64.
@@ -138,6 +145,15 @@ fn child(dir: PathBuf) -> ! {
     say("\nready\n");
 
     std::thread::scope(|s| {
+        if subcompactions() > 1 {
+            // Lets the parent check that kills land on split compactions.
+            s.spawn(|| {
+                while db.stats().subcompactions == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                say("split\n");
+            });
+        }
         for t in 0..THREADS {
             let db = &db;
             s.spawn(move || {
@@ -208,7 +224,8 @@ impl Drop for FailureGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!(
-                "failed at iteration {}; re-run with FERRITE_KILL_SEED={} FERRITE_KILL_ITERS={}{}",
+                "failed at iteration {}; re-run with FERRITE_KILL_SEED={} FERRITE_KILL_ITERS={}{} \
+                 FERRITE_KILL_SUBCOMPACTIONS={}",
                 self.iteration,
                 self.seed,
                 self.iters,
@@ -216,7 +233,8 @@ impl Drop for FailureGuard {
                     " FERRITE_KILL_BLOB=1"
                 } else {
                     ""
-                }
+                },
+                subcompactions()
             );
             if let Some(dir) = self.dir.take() {
                 eprintln!("database kept at {}", dir.keep().display());
@@ -245,7 +263,7 @@ fn parent() {
     // that round, which every later recovery must reproduce.
     let mut recovered: Vec<[usize; THREADS]> = Vec::new();
     let (mut acked, mut iters_with_acks, mut iters_with_compacted_data) = (0, 0, 0);
-    let mut iters_with_blob_files = 0;
+    let (mut iters_with_blob_files, mut iters_with_splits) = (0, 0);
     let blobs = blobs_enabled();
 
     for iteration in 0..iters {
@@ -261,7 +279,8 @@ fn parent() {
         let round = recovered.len();
         let delay = MIN_DELAY_MS + rng.next() % (MAX_DELAY_MS - MIN_DELAY_MS + 1);
 
-        let acks = run_and_kill(&dir, round, rng.next(), Duration::from_millis(delay));
+        let (acks, split) = run_and_kill(&dir, round, rng.next(), Duration::from_millis(delay));
+        iters_with_splits += usize::from(split);
         let round_acked: usize = acks.iter().sum();
         acked += round_acked;
         iters_with_acks += usize::from(round_acked > 0);
@@ -315,7 +334,8 @@ fn parent() {
     println!(
         "{iters} kills, {acked} acknowledged writes checked, {iters_with_acks} iterations with \
          acknowledgements, {iters_with_compacted_data} with tables below L0, \
-         {iters_with_blob_files} with blob files, seed {seed}, {:.1?}",
+         {iters_with_blob_files} with blob files, {iters_with_splits} with split \
+         compactions, seed {seed}, {:.1?}",
         started.elapsed()
     );
     assert!(
@@ -330,11 +350,16 @@ fn parent() {
         !blobs || iters < 25 || iters_with_blob_files > 0,
         "FERRITE_KILL_BLOB is set, but no recovered database had blob files"
     );
+    assert!(
+        subcompactions() <= 1 || iters < 25 || iters_with_splits > 0,
+        "FERRITE_KILL_SUBCOMPACTIONS is set, but no child split a compaction"
+    );
 }
 
 /// Runs one child for `delay` after it is ready, kills it, and returns how
-/// many writes each of its threads acknowledged.
-fn run_and_kill(dir: &Path, round: usize, seed: u64, delay: Duration) -> [usize; THREADS] {
+/// many writes each of its threads acknowledged, and whether it finished a
+/// split compaction.
+fn run_and_kill(dir: &Path, round: usize, seed: u64, delay: Duration) -> ([usize; THREADS], bool) {
     let mut child = KillOnDrop(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
@@ -349,14 +374,14 @@ fn run_and_kill(dir: &Path, round: usize, seed: u64, delay: Duration) -> [usize;
     );
     let (ready_tx, ready_rx) = mpsc::channel();
     let stdout = child.0.stdout.take().unwrap();
-    let reader: JoinHandle<[usize; THREADS]> = std::thread::spawn(move || {
+    let reader: JoinHandle<([usize; THREADS], bool)> = std::thread::spawn(move || {
         let mut stdout = BufReader::new(stdout);
-        let mut acks = [0; THREADS];
+        let (mut acks, mut split) = ([0; THREADS], false);
         let mut line = String::new();
         loop {
             line.clear();
             if stdout.read_line(&mut line).expect("read child stdout") == 0 {
-                return acks;
+                return (acks, split);
             }
             // A line cut short by the kill is not an acknowledgement.
             let Some(text) = line.strip_suffix('\n') else {
@@ -364,6 +389,8 @@ fn run_and_kill(dir: &Path, round: usize, seed: u64, delay: Duration) -> [usize;
             };
             if text == "ready" {
                 let _ = ready_tx.send(());
+            } else if text == "split" {
+                split = true;
             } else if let Some(ack) = text.strip_prefix("ack ") {
                 let (t, i) = ack.split_once(' ').expect("malformed ack");
                 let (t, i): (usize, usize) = (t.parse().unwrap(), i.parse().unwrap());

@@ -29,6 +29,10 @@ struct GateState {
     blocked: bool,
     /// Table syncs fail, including one blocked when this was set.
     fail: bool,
+    /// Table syncs until one fails (that one only): 1 is the next. 0 is off.
+    fail_nth_sync: usize,
+    /// That sync panics instead.
+    panic: bool,
     appends: usize,
 }
 
@@ -53,6 +57,12 @@ impl Gate {
 
     fn fail_from_now_on(&self) {
         self.lock().fail = true;
+    }
+
+    /// Fails, or panics in, only the `n`th table sync from now.
+    pub(crate) fn fail_nth_sync(&self, n: usize, panic: bool) {
+        let mut st = self.lock();
+        (st.fail_nth_sync, st.panic) = (n, panic);
     }
 
     fn appends(&self) -> usize {
@@ -101,7 +111,10 @@ impl Gate {
             st.sync_armed = false;
             st = self.block(st);
         }
-        if st.fail {
+        let nth = st.fail_nth_sync == 1;
+        st.fail_nth_sync = st.fail_nth_sync.saturating_sub(1);
+        assert!(!(nth && st.panic), "injected table sync panic");
+        if st.fail || nth {
             return Err(Error::from(std::io::Error::other(
                 "injected table sync error",
             )));
@@ -244,7 +257,7 @@ fn check_keys(db: &Db, n: usize) {
     }
 }
 
-fn table_names(fs: &MemFs) -> Vec<u64> {
+pub(crate) fn table_names(fs: &MemFs) -> Vec<u64> {
     fs.list_dir(Path::new(DIR))
         .unwrap()
         .iter()
@@ -449,14 +462,24 @@ fn a_failed_table_write_wakes_stalled_writers_and_fails_later_writes() {
 
 #[test]
 fn shutdown_during_a_long_compaction_is_prompt() {
+    // One output file, so only the entry count stops the merge.
+    shutdown_during_a_long_compaction(1, 1 << 30);
+}
+
+#[test]
+fn shutdown_stops_every_range_of_a_split_compaction() {
+    shutdown_during_a_long_compaction(4, 1 << 20);
+}
+
+fn shutdown_during_a_long_compaction(max_subcompactions: usize, target_file_size: u64) {
     let (mem, gate, fs) = gated();
     let lazy = Options {
         write_buffer_size: 4 << 20,
         level0_file_compaction_trigger: 1000,
         level0_slowdown_writes_trigger: usize::MAX,
         level0_stop_writes_trigger: usize::MAX,
-        // One output file, so only the entry count stops the merge.
-        target_file_size: 1 << 30,
+        target_file_size,
+        max_subcompactions,
         durability: Durability::None,
         ..Options::default()
     };
@@ -497,9 +520,12 @@ fn shutdown_during_a_long_compaction_is_prompt() {
     drop(inner);
 
     // A full merge appends a few thousand blocks; a cancelled one stops
-    // within 4096 entries, a few dozen blocks.
+    // within 4096 entries (per range), a few dozen blocks.
     let after = gate.appends() - appends;
-    assert!(after < 200, "{after} appends after shutdown began");
+    assert!(
+        after < 200 * max_subcompactions,
+        "{after} appends after shutdown began"
+    );
     assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     assert_eq!(table_names(&mem), inputs, "partial outputs were removed");
     let db = open(&fs, lazy);

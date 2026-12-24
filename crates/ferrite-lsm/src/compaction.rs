@@ -15,7 +15,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ferrite_core::fs::{FileSystem, WritableFile};
 use ferrite_core::iter::InternalIterator;
@@ -76,6 +77,86 @@ pub(crate) struct Merged {
     /// Record bytes of the values read back from blob files to be relocated
     /// or inlined.
     pub(crate) relocated_bytes: u64,
+    /// Key ranges merged in parallel; 0 if the compaction was not split.
+    pub(crate) subcompactions: u64,
+}
+
+impl Merged {
+    /// Adds the output of the next key range.
+    fn append(&mut self, next: Merged) {
+        self.tables.extend(next.tables);
+        self.blobs.extend(next.blobs);
+        for (number, bytes) in next.garbage {
+            let sum = self.garbage.entry(number).or_default();
+            *sum = sum.saturating_add(bytes);
+        }
+        self.relocated_bytes += next.relocated_bytes;
+    }
+}
+
+/// User keys from `start` (inclusive) to `end` (exclusive), unbounded where
+/// `None`. Bounds are user keys so that all versions of a key are in one
+/// range.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KeyRange {
+    start: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
+}
+
+impl KeyRange {
+    fn is_past_end(&self, user_key: &[u8]) -> bool {
+        self.end.as_deref().is_some_and(|end| user_key >= end)
+    }
+
+    fn overlaps(&self, f: &FileMetaData) -> bool {
+        !self.is_past_end(f.smallest.user_key())
+            && self
+                .start
+                .as_deref()
+                .is_none_or(|start| f.largest.user_key() >= start)
+    }
+}
+
+/// Most anchors taken from one input table when splitting a compaction.
+const ANCHORS_PER_TABLE: usize = 128;
+
+/// Boundaries that cut the keys described by `anchors` into ranges of similar
+/// weight: at most `max_ranges`, and at most one per `min_weight`. An anchor
+/// is a user key and the weight of the data that ends at it. Boundaries are
+/// strictly increasing and lie after `smallest` and before `largest`, the
+/// bounds of all the data, where a cut could only make an almost empty range.
+fn split_points(
+    mut anchors: Vec<(Vec<u8>, u64)>,
+    smallest: &[u8],
+    largest: &[u8],
+    max_ranges: usize,
+    min_weight: u64,
+) -> Vec<Vec<u8>> {
+    anchors.sort_unstable();
+    let total: u128 = anchors.iter().map(|a| u128::from(a.1)).sum();
+    let ranges = (total / u128::from(min_weight.max(1))).min(max_ranges as u128);
+    let mut points: Vec<Vec<u8>> = Vec::new();
+    let mut sum = 0u128;
+    // The boundary being looked for ends the first `next / ranges` of the
+    // weight.
+    let mut next = 1;
+    for (key, weight) in anchors {
+        if next >= ranges {
+            break;
+        }
+        sum += u128::from(weight);
+        if sum * ranges < total * next {
+            continue;
+        }
+        let previous = points.last().map_or(smallest, Vec::as_slice);
+        if key.as_slice() <= previous || key.as_slice() >= largest {
+            continue;
+        }
+        points.push(key);
+        // One heavy key may pass several targets.
+        next = sum * ranges / total + 1;
+    }
+    points
 }
 
 /// Byte limit of a level below L0.
@@ -243,6 +324,72 @@ impl Compaction {
             && !self.inline_blobs
     }
 
+    /// The key ranges to merge separately: they are in order, do not
+    /// overlap, and cover every key. See `docs/SUBCOMPACTION.md`.
+    fn ranges(&self, opts: &Options, tables: &TableCache) -> Result<Vec<KeyRange>> {
+        let whole = vec![KeyRange::default()];
+        if opts.max_subcompactions <= 1 {
+            return Ok(whole);
+        }
+        let files = || self.inputs.iter().chain(&self.next_inputs);
+        // Input tables naming each blob file that is to be relocated.
+        let mut sharers: BTreeMap<u64, u64> = BTreeMap::new();
+        for r in files().flat_map(|f| &f.blob_refs) {
+            if self.relocate.contains_key(r) {
+                *sharers.entry(*r).or_default() += 1;
+            }
+        }
+        // Bytes to read for a table: its own, and its share of those blob
+        // files. An estimate, used only for balance.
+        let cost = |f: &FileMetaData| {
+            let blobs = f.blob_refs.iter().filter_map(|r| {
+                let size = self.relocate.get(r)?;
+                Some(size / sharers.get(r)?)
+            });
+            blobs.fold(f.file_size, u64::saturating_add)
+        };
+        let total = files().fold(0u64, |sum, f| sum.saturating_add(cost(f)));
+        if total / 2 < opts.target_file_size {
+            return Ok(whole);
+        }
+        let mut anchors = Vec::new();
+        for f in files() {
+            let cost = u128::from(cost(f));
+            let size = u128::from(f.file_size.max(1));
+            for (key, bytes) in tables.get(f.number)?.key_anchors(ANCHORS_PER_TABLE)? {
+                let user_key = ParsedInternalKey::parse(&key)
+                    .ok_or_else(|| Error::corruption("malformed index key during compaction"))?
+                    .user_key
+                    .to_vec();
+                let weight = u128::from(bytes) * cost / size;
+                anchors.push((user_key, u64::try_from(weight).unwrap_or(u64::MAX)));
+            }
+        }
+        let (a, b) = (key_range(&self.inputs), key_range(&self.next_inputs));
+        let (smallest, largest) = if self.next_inputs.is_empty() {
+            a
+        } else {
+            (a.0.min(b.0), a.1.max(b.1))
+        };
+        let points = split_points(
+            anchors,
+            smallest,
+            largest,
+            opts.max_subcompactions,
+            opts.target_file_size,
+        );
+        let mut ranges = whole;
+        for point in points {
+            let last = ranges.last_mut().expect("never empty");
+            last.end = Some(point.clone());
+            ranges.push(KeyRange {
+                start: Some(point),
+                end: None,
+            });
+        }
+        Ok(ranges)
+    }
+
     /// Whether no level below the output may hold `user_key`.
     fn is_bottom_for(&self, user_key: &[u8]) -> bool {
         !self
@@ -291,7 +438,7 @@ impl Compaction {
     }
 }
 
-/// Input entries merged between checks of [`Outputs::stop`].
+/// Input entries merged between checks for a cancelled merge.
 const STOP_CHECK_INTERVAL: usize = 4096;
 
 /// Writes the sorted output of a compaction, starting a new file once the
@@ -299,6 +446,8 @@ const STOP_CHECK_INTERVAL: usize = 4096;
 /// versions of a key go to one file, because a read searches only one file
 /// per level below L0, so a key with many retained versions can make a file
 /// much larger than the target.
+///
+/// The callbacks are shared by the threads of a split compaction.
 pub(crate) struct Outputs<'a> {
     pub(crate) fs: &'a dyn FileSystem,
     pub(crate) dir: &'a Path,
@@ -306,11 +455,11 @@ pub(crate) struct Outputs<'a> {
     /// Reserves a number for the next output file. It must protect the
     /// number from obsolete-file cleanup before returning, because the file
     /// is created right after.
-    pub(crate) new_file_number: &'a mut dyn FnMut() -> u64,
+    pub(crate) new_file_number: &'a (dyn Fn() -> u64 + Sync),
     /// Polled before each output file and every [`STOP_CHECK_INTERVAL`]
     /// input entries; once it returns true the merge fails and its outputs
     /// are removed.
-    pub(crate) stop: &'a dyn Fn() -> bool,
+    pub(crate) stop: &'a (dyn Fn() -> bool + Sync),
     /// Reads the values that `Compaction::relocate` selects. Their blob
     /// files stay on disk throughout: the inputs reference them in the
     /// current version, and only the compaction thread removes references.
@@ -319,47 +468,122 @@ pub(crate) struct Outputs<'a> {
 
 impl Outputs<'_> {
     /// Merges the inputs of `c` into new tables, and relocated values into
-    /// new blob files. Each file is synced, but its directory entry is not.
-    /// On failure the new files are removed.
-    pub(crate) fn merge(mut self, c: &Compaction, tables: &TableCache) -> Result<Merged> {
-        let mut created = Vec::new();
-        let result = self.try_merge(c, tables, &mut created);
+    /// new blob files, on several threads if `Options::max_subcompactions`
+    /// allows. Each file is synced, but its directory entry is not. On
+    /// failure the new files are removed, those of every range.
+    pub(crate) fn merge(&self, c: &Compaction, tables: &TableCache) -> Result<Merged> {
+        let ranges = c.ranges(self.opts, tables)?;
+        let created = Mutex::new(Vec::new());
+        let result = match ranges.as_slice() {
+            [range] => self.merge_range(c, tables, range, self.stop, &created),
+            ranges => self.merge_parallel(c, tables, ranges, &created),
+        };
         if result.is_err() {
-            for kind in created {
+            for kind in lock(&created).drain(..) {
                 let _ = self.fs.remove_file(&self.dir.join(kind.file_name()));
             }
         }
         result
     }
 
+    /// Merges each range on its own thread, one of them this one, and joins
+    /// the outputs in key order. The first failure stops the other ranges
+    /// and is the one returned.
+    fn merge_parallel(
+        &self,
+        c: &Compaction,
+        tables: &TableCache,
+        ranges: &[KeyRange],
+        created: &Mutex<Vec<FileKind>>,
+    ) -> Result<Merged> {
+        let aborted = AtomicBool::new(false);
+        let stop = || aborted.load(Ordering::Relaxed) || (self.stop)();
+        let next = AtomicUsize::new(0);
+        let first_error = Mutex::new(None);
+        let done: Mutex<Vec<Option<Merged>>> = Mutex::new(ranges.iter().map(|_| None).collect());
+        // Takes ranges until none is left, so that a thread that could not
+        // be started costs time only.
+        let work = || {
+            let _guard = AbortOnPanic(&aborted);
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(range) = ranges.get(i) else {
+                    return;
+                };
+                match self.merge_range(c, tables, range, &stop, created) {
+                    Ok(merged) => lock(&done)[i] = Some(merged),
+                    Err(e) => {
+                        // Recorded before the flag is set, so the others'
+                        // "cancelled" errors cannot take its place.
+                        lock(&first_error).get_or_insert(e);
+                        aborted.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        };
+        // Joins every thread; if one panicked, so does this.
+        std::thread::scope(|s| {
+            for _ in 1..ranges.len() {
+                let thread = std::thread::Builder::new().name("ferrite-subcompact".to_owned());
+                if thread.spawn_scoped(s, work).is_err() {
+                    break;
+                }
+            }
+            work();
+        });
+        if let Some(e) = lock(&first_error).take() {
+            return Err(e);
+        }
+        let mut out = Merged {
+            subcompactions: ranges.len() as u64,
+            ..Merged::default()
+        };
+        for merged in lock(&done).drain(..) {
+            out.append(merged.expect("every range succeeded"));
+        }
+        Ok(out)
+    }
+
     /// Reserves a number and creates the file.
     fn create(
-        &mut self,
+        &self,
         kind: fn(u64) -> FileKind,
-        created: &mut Vec<FileKind>,
+        stop: &dyn Fn() -> bool,
+        created: &Mutex<Vec<FileKind>>,
     ) -> Result<(u64, Box<dyn WritableFile>)> {
-        if (self.stop)() {
+        if stop() {
             return Err(cancelled());
         }
         let number = (self.new_file_number)();
         let file = self.fs.create(&self.dir.join(kind(number).file_name()))?;
-        created.push(kind(number));
+        lock(created).push(kind(number));
         Ok((number, file))
     }
 
-    fn try_merge(
-        &mut self,
+    /// Merges the input entries within `range`, adding the files it creates
+    /// to `created`.
+    fn merge_range(
+        &self,
         c: &Compaction,
         tables: &TableCache,
-        created: &mut Vec<FileKind>,
+        range: &KeyRange,
+        stop: &dyn Fn() -> bool,
+        created: &Mutex<Vec<FileKind>>,
     ) -> Result<Merged> {
         let mut children: Vec<BoxedIter> = Vec::new();
         for f in c.inputs.iter().chain(&c.next_inputs) {
-            let table = tables.get(f.number)?;
-            children.push(Box::new(table.iter_without_filling_cache()));
+            if range.overlaps(f) {
+                let table = tables.get(f.number)?;
+                children.push(Box::new(table.iter_without_filling_cache()));
+            }
         }
         let mut input = MergingIterator::new(children);
-        input.seek_to_first();
+        match &range.start {
+            None => input.seek_to_first(),
+            // Sorts before every version of `start`.
+            Some(start) => input.seek(InternalKey::for_lookup(start, SeqNo::MAX).as_bytes()),
+        }
 
         let table_opts = TableOptions {
             block_size: self.opts.block_size,
@@ -383,11 +607,14 @@ impl Outputs<'_> {
         let mut seen = 0usize;
         while input.valid() {
             seen += 1;
-            if seen.is_multiple_of(STOP_CHECK_INTERVAL) && (self.stop)() {
+            if seen.is_multiple_of(STOP_CHECK_INTERVAL) && stop() {
                 return Err(cancelled());
             }
             let parsed = ParsedInternalKey::parse(input.key())
                 .ok_or_else(|| Error::corruption("malformed key during compaction"))?;
+            if range.is_past_end(parsed.user_key) {
+                break;
+            }
             // Versions of a key arrive newest first.
             if current_key.as_deref() != Some(parsed.user_key) {
                 current_key = Some(parsed.user_key.to_vec());
@@ -429,7 +656,7 @@ impl Outputs<'_> {
                     .push(finish(number, builder, refs.into_iter().collect())?);
             }
             if open.is_none() {
-                let (number, file) = self.create(FileKind::Table, created)?;
+                let (number, file) = self.create(FileKind::Table, stop, created)?;
                 open = Some((number, TableBuilder::new(file, table_opts), BTreeSet::new()));
             }
             let (_, builder, refs) = open.as_mut().expect("opened above");
@@ -466,7 +693,7 @@ impl Outputs<'_> {
                             out.blobs.push(finish_blob(number, b)?);
                         }
                         if blob_out.is_none() {
-                            let (number, file) = self.create(FileKind::Blob, created)?;
+                            let (number, file) = self.create(FileKind::Blob, stop, created)?;
                             let b = BlobFileBuilder::new(file, number, self.opts.compression)?;
                             blob_out = Some((number, b));
                         }
@@ -512,6 +739,21 @@ impl Outputs<'_> {
         }
         Ok(out)
     }
+}
+
+/// Stops the other ranges of a split compaction if this one panics.
+struct AbortOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Counts a blob record that no output will reference.
@@ -666,6 +908,18 @@ mod tests {
         bottom: bool,
         opts: &Options,
     ) -> (Arc<Version>, Vec<Vec<Entry>>) {
+        let (version, files, _) = run_split_merge(tables, smallest, bottom, opts);
+        (version, files)
+    }
+
+    /// Like [`run_merge`], also returning how many ranges were merged in
+    /// parallel.
+    fn run_split_merge(
+        tables: &[Vec<Entry>],
+        smallest: u64,
+        bottom: bool,
+        opts: &Options,
+    ) -> (Arc<Version>, Vec<Vec<Entry>>, u64) {
         let fs = Arc::new(MemFs::new());
         let dir = Path::new("/db");
         fs.create_dir_all(dir).unwrap();
@@ -715,11 +969,12 @@ mod tests {
         };
         let cache = TableCache::new(fs.clone(), dir.to_path_buf(), 16, None);
         let blobs = BlobCache::new(fs.clone(), dir.to_path_buf(), 4);
+        let versions = Mutex::new(versions);
         let outputs = Outputs {
             fs: fs.as_ref(),
             dir,
             opts,
-            new_file_number: &mut || versions.new_file_number(),
+            new_file_number: &|| lock(&versions).new_file_number(),
             stop: &|| false,
             blobs: &blobs,
         }
@@ -741,9 +996,11 @@ mod tests {
             it.status().unwrap();
             files.push(entries);
         }
+        let split = outputs.subcompactions;
+        let mut versions = lock(&versions);
         // Rejected if two output files share a user key.
         versions.log_and_apply(c.edit(outputs)).unwrap();
-        (versions.current(), files)
+        (versions.current(), files, split)
     }
 
     /// What a merge should keep, stated per key rather than as a scan.
@@ -793,6 +1050,7 @@ mod tests {
             smallest in 0u64..65,
             bottom in any::<bool>(),
             target in prop_oneof![Just(1u64), 40u64..300, Just(1 << 20)],
+            subcompactions in 0usize..6,
         ) {
             let mut tables: Vec<Vec<Entry>> = vec![Vec::new(); 3];
             let mut input: Vec<Entry> = Vec::new();
@@ -805,7 +1063,9 @@ mod tests {
             tables.retain(|t| !t.is_empty());
             tables.iter_mut().for_each(|t| sort(t));
 
-            let (_, files) = run_merge(&tables, smallest, bottom, &small_blocks(target));
+            let mut opts = small_blocks(target);
+            opts.max_subcompactions = subcompactions;
+            let (_, files) = run_merge(&tables, smallest, bottom, &opts);
             for pair in files.windows(2) {
                 prop_assert!(pair[0].last().unwrap().0 < pair[1][0].0);
             }
@@ -825,6 +1085,75 @@ mod tests {
                     prop_assert_eq!(before, after, "key {:?} at {}", key, seq);
                 }
             }
+        }
+    }
+
+    fn points(anchors: &[(&str, u64)], max: usize, min: u64) -> Vec<String> {
+        let anchors = anchors
+            .iter()
+            .map(|&(k, w)| (k.as_bytes().to_vec(), w))
+            .collect();
+        split_points(anchors, b"a", b"z", max, min)
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn split_points_balance_the_weight() {
+        let even = [("b", 10), ("d", 10), ("f", 10), ("z", 10)];
+        assert_eq!(points(&even, 4, 1), ["b", "d", "f"]);
+        assert_eq!(points(&even, 2, 1), ["d"]);
+        assert!(points(&even, 1, 1).is_empty());
+        assert!(points(&even, 0, 1).is_empty());
+        assert!(points(&[], 4, 1).is_empty());
+        // Two tables over the same keys, given one after the other.
+        let two = [("d", 10), ("z", 10), ("e", 10), ("y", 10)];
+        assert_eq!(points(&two, 2, 1), ["e"]);
+    }
+
+    #[test]
+    fn split_points_respect_the_minimum_weight() {
+        let even = [("b", 10), ("d", 10), ("f", 10), ("z", 10)];
+        assert_eq!(points(&even, 4, 20), ["d"]);
+        assert!(points(&even, 4, 21).is_empty());
+        assert_eq!(points(&even, 4, 0).len(), 3, "0 is no minimum");
+    }
+
+    #[test]
+    fn a_heavy_key_gives_one_split_point_and_the_ends_none() {
+        assert_eq!(points(&[("b", 1), ("m", 90), ("z", 9)], 4, 1), ["m"]);
+        assert_eq!(points(&[("m", 50), ("m", 50), ("z", 1)], 4, 1), ["m"]);
+        assert!(points(&[("a", 90), ("z", 10)], 4, 1).is_empty());
+        assert!(points(&[("b", 1), ("z", 99)], 4, 1).is_empty());
+        let huge = [("b", u64::MAX), ("c", u64::MAX), ("z", u64::MAX)];
+        assert_eq!(points(&huge, 3, 1), ["b", "c"]);
+    }
+
+    #[test]
+    fn a_split_merge_writes_the_same_entries() {
+        let mut tables: Vec<Vec<Entry>> = vec![Vec::new(); 3];
+        for seq in 1..=3000u64 {
+            let key = format!("k{:03}", seq * 7919 % 400).into_bytes();
+            let kind = if seq % 5 == 0 {
+                ValueKind::Delete
+            } else {
+                ValueKind::Put
+            };
+            tables[seq as usize % 3].push((key, seq, kind));
+        }
+        tables.iter_mut().for_each(|t| sort(t));
+        for bottom in [false, true] {
+            let mut opts = small_blocks(1024);
+            let (_, one, split) = run_split_merge(&tables, 2000, bottom, &opts);
+            assert_eq!(split, 0);
+            opts.max_subcompactions = 4;
+            let (_, four, split) = run_split_merge(&tables, 2000, bottom, &opts);
+            assert_eq!(split, 4);
+            assert_eq!(one.concat(), four.concat());
+            // Too little input for a second range.
+            opts.target_file_size = 1 << 20;
+            assert_eq!(run_split_merge(&tables, 2000, bottom, &opts).2, 0);
         }
     }
 

@@ -59,6 +59,15 @@ fn set_option(options: &mut Options, key: &str, value: &str) -> BenchResult<Stri
             options.write_buffer_size = v;
             Ok(v.to_string())
         }
+        "max_subcompactions" => {
+            let v: usize = value
+                .parse()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| bad("a positive number"))?;
+            options.max_subcompactions = v;
+            Ok(v.to_string())
+        }
         "compression" => {
             options.compression = match value {
                 "none" => CompressionType::None,
@@ -88,8 +97,8 @@ fn set_option(options: &mut Options, key: &str, value: &str) -> BenchResult<Stri
         }
         _ => Err(format!(
             "--ferrite-opt: unknown key {key:?}; expected concurrent_memtable_writes, \
-             block_cache_bytes, write_buffer_size, compression, blob_value_threshold, \
-             blob_gc_age_cutoff or blob_gc_force_threshold"
+             block_cache_bytes, write_buffer_size, max_subcompactions, compression, \
+             blob_value_threshold, blob_gc_age_cutoff or blob_gc_force_threshold"
         )
         .into()),
     }
@@ -213,6 +222,7 @@ impl KvEngine for FerriteEngine {
             blob_garbage_bytes: stats.blob_garbage_bytes,
             blob_bytes_written: stats.blob_bytes_written,
             blob_bytes_relocated: stats.blob_bytes_relocated,
+            subcompactions: stats.subcompactions,
         })
     }
 
@@ -239,6 +249,7 @@ mod tests {
             "write_buffer_size=04096",
             "concurrent_memtable_writes=false",
             "block_cache_bytes=0",
+            "max_subcompactions=04",
             "compression=lz4",
             "blob_value_threshold=0512",
             "blob_gc_age_cutoff=0.5",
@@ -253,6 +264,8 @@ mod tests {
         assert_eq!(opts["write_buffer_size"], "4096");
         assert!(!options.concurrent_memtable_writes);
         assert_eq!(options.block_cache_bytes, 0);
+        assert_eq!(options.max_subcompactions, 4);
+        assert_eq!(opts["max_subcompactions"], "4");
         assert_eq!(options.compression, CompressionType::Lz4);
         assert_eq!(options.blob_value_threshold, Some(512));
         assert_eq!(opts["blob_value_threshold"], "512");
@@ -264,6 +277,7 @@ mod tests {
             (vec!["block_cache_bytes"], "expected key=value"),
             (vec!["block_cache_bytes=lots"], "a number of bytes"),
             (vec!["write_buffer_size=0"], "a positive number"),
+            (vec!["max_subcompactions=0"], "a positive number"),
             (vec!["concurrent_memtable_writes=1"], "true or false"),
             (vec!["compression=zstd"], "none or lz4"),
             (vec!["blob_value_threshold=0"], "a positive number"),

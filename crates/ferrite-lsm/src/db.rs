@@ -59,7 +59,10 @@
 //!   number. The compaction thread picks under `state`, merges without it
 //!   and applies under it again. Only the compaction thread removes files
 //!   from a version, and a flush only adds L0 files, so the inputs of a
-//!   picked compaction stay valid while it runs.
+//!   picked compaction stay valid while it runs. With
+//!   `Options::max_subcompactions` above 1 it may merge disjoint key ranges
+//!   of the one compaction on scoped threads, which end before it applies
+//!   the single edit (`docs/SUBCOMPACTION.md`).
 //! * New files are protected from obsolete-file cleanup by `pending_outputs`:
 //!   a table's number is recorded there (under `state`) before the file is
 //!   created and removed when the edit naming it is applied. Cleanup lists
@@ -1440,15 +1443,16 @@ impl DbInner {
             st.versions.log_and_apply(c.trivial_move_edit())
         } else {
             drop(st);
-            let mut allocated = Vec::new();
+            let allocated = Mutex::new(Vec::new());
             let merged = {
                 // Briefly takes `state` per output file; the number is
-                // pending before the file exists.
-                let mut new_file_number = || {
+                // pending before the file exists. Subcompaction threads call
+                // this too; `allocated` is a leaf lock.
+                let new_file_number = || {
                     let mut st = self.lock_state();
                     let n = st.versions.new_file_number();
                     st.pending_outputs.insert(n);
-                    allocated.push(n);
+                    allocated.lock().unwrap_or_else(|e| e.into_inner()).push(n);
                     n
                 };
                 let stop = || self.shutting_down.load(Ordering::Relaxed);
@@ -1456,7 +1460,7 @@ impl DbInner {
                     fs: self.fs.as_ref(),
                     dir: &self.dir,
                     opts: &self.opts,
-                    new_file_number: &mut new_file_number,
+                    new_file_number: &new_file_number,
                     stop: &stop,
                     blobs: &self.blobs,
                 }
@@ -1476,15 +1480,17 @@ impl DbInner {
                 );
                 let blob_bytes = outputs.blobs.iter().map(|b| b.file_size).sum();
                 let relocated = outputs.relocated_bytes;
+                let subcompactions = outputs.subcompactions;
                 st.versions.log_and_apply(c.edit(outputs))?;
                 add(&self.counters.blob_bytes_written, blob_bytes);
                 add(&self.counters.blob_bytes_relocated, relocated);
+                add(&self.counters.subcompactions, subcompactions);
                 if c.forced_blob_gc {
                     add(&self.counters.blob_gc_compactions, 1);
                 }
                 Ok(())
             });
-            for n in allocated {
+            for n in allocated.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 st.pending_outputs.remove(&n);
             }
             result

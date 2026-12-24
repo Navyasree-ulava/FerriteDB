@@ -152,6 +152,8 @@ pub struct EngineSnapshot {
     pub blob_bytes_written: u64,
     /// Blob record bytes that compactions read back to rewrite them.
     pub blob_bytes_relocated: u64,
+    /// Key ranges merged in parallel by compactions that were split.
+    pub subcompactions: u64,
 }
 
 /// What an engine's counters did during the timed phase. All fields are
@@ -209,6 +211,10 @@ pub struct EngineStats {
     /// phase.
     #[serde(default)]
     pub blob_bytes_relocated: u64,
+    /// Key ranges merged in parallel by compactions that were split. Zero
+    /// without `max_subcompactions`; absent in older reports.
+    #[serde(default)]
+    pub subcompactions: u64,
 }
 
 impl EngineStats {
@@ -249,6 +255,7 @@ impl EngineStats {
             blob_bytes_relocated: end
                 .blob_bytes_relocated
                 .saturating_sub(start.blob_bytes_relocated),
+            subcompactions: end.subcompactions.saturating_sub(start.subcompactions),
             files_start: start.files,
             files_end: end.files,
         }
@@ -427,6 +434,7 @@ mod tests {
             blob_garbage_bytes: 10,
             blob_bytes_written: 1000,
             blob_bytes_relocated: 5,
+            subcompactions: 4,
         };
         let end = EngineSnapshot {
             block_cache_hits: 25,
@@ -448,6 +456,7 @@ mod tests {
             blob_garbage_bytes: 700,
             blob_bytes_written: 4500,
             blob_bytes_relocated: 105,
+            subcompactions: 10,
         };
         let stats = EngineStats::between(start, end);
         assert_eq!(
@@ -473,6 +482,7 @@ mod tests {
                 blob_garbage_bytes: 700,
                 blob_bytes_written: 3500,
                 blob_bytes_relocated: 100,
+                subcompactions: 6,
             }
         );
 

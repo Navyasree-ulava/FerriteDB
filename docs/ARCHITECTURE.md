@@ -401,7 +401,10 @@ They take only the `state` lock and release it for all table I/O.
 * **Compaction** picks under the lock, merges without it and applies under
   it again. Only this thread removes files from a version and a flush only
   adds L0 files, so a picked compaction's inputs stay valid while it runs.
-  Output numbers come from a closure that briefly takes the lock.
+  Output numbers come from a closure that briefly takes the lock. With
+  `Options::max_subcompactions` above 1 (the default is 1), one compaction may
+  be split into disjoint key ranges merged on scoped threads and applied as
+  one edit; see [SUBCOMPACTION.md](SUBCOMPACTION.md).
 * **Pending outputs.** A table number goes into `pending_outputs` (under
   `state`) before its file is created and leaves when the edit naming it is
   applied. Obsolete-file cleanup lists the directory under `state`, treats

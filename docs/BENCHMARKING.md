@@ -126,6 +126,7 @@ diagnosing or tuning runs. It is an error with any other engine.
 | `concurrent_memtable_writes` | `true` or `false` |
 | `block_cache_bytes` | bytes; `0` disables the cache |
 | `write_buffer_size` | bytes, greater than 0 |
+| `max_subcompactions` | greater than 0; most parallel key ranges per compaction (default 1; `engine_stats.subcompactions` counts them) |
 | `compression` | `none` or `lz4` |
 | `blob_value_threshold` | bytes, greater than 0; values at least this long go to blob files (default: off) |
 | `blob_gc_age_cutoff` | fraction `0..=1` of the oldest blob files collected |

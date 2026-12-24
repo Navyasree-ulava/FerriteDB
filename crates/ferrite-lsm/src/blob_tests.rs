@@ -19,7 +19,7 @@ use proptest::prelude::*;
 use crate::blob_file::BlobPointer;
 use crate::filename::FileKind;
 use crate::version_edit::legacy;
-use crate::{CompressionType, Db, Durability, Options, RecoveryMode, WriteBatch};
+use crate::{CompressionType, Db, Durability, Options, RecoveryMode, Stats, WriteBatch};
 
 const DIR: &str = "/db";
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -47,7 +47,7 @@ fn scan_all(db: &Db) -> Result<Model> {
 }
 
 /// Numbers of the `.blob` files in the database directory.
-fn blob_files_on_disk(fs: &dyn FileSystem) -> BTreeSet<u64> {
+pub(crate) fn blob_files_on_disk(fs: &dyn FileSystem) -> BTreeSet<u64> {
     fs.list_dir(Path::new(DIR))
         .unwrap()
         .iter()
@@ -58,7 +58,7 @@ fn blob_files_on_disk(fs: &dyn FileSystem) -> BTreeSet<u64> {
         .collect()
 }
 
-fn live_blob_files(db: &Db) -> BTreeSet<u64> {
+pub(crate) fn live_blob_files(db: &Db) -> BTreeSet<u64> {
     db.inner
         .current_version()
         .0
@@ -70,7 +70,7 @@ fn live_blob_files(db: &Db) -> BTreeSet<u64> {
 
 /// Every table's `blob_refs` is exactly the set of blob files its pointers
 /// name, and every pointer decodes.
-fn check_refs(db: &Db) {
+pub(crate) fn check_refs(db: &Db) {
     let (version, _) = db.inner.current_version();
     for f in version.files.iter().flatten() {
         let mut named = BTreeSet::new();
@@ -644,11 +644,11 @@ fn crash_value(i: u32) -> Vec<u8> {
 
 /// Writes one separated value per step, synced, with explicit flushes, each
 /// followed by the compactions it triggers. Returns how many writes were
-/// acknowledged, how many were attempted, and the blob bytes relocated.
-fn crash_workload(fs: Arc<FaultFs>, opts: &Options) -> (u32, u32, u64) {
+/// acknowledged, how many were attempted, and the final statistics.
+fn crash_workload(fs: Arc<FaultFs>, opts: &Options) -> (u32, u32, Stats) {
     let (mut durable, mut attempted) = (0, 0);
     let Ok(db) = Db::open_with_fs(fs as Arc<dyn FileSystem>, DIR, opts.clone()) else {
-        return (0, 0, 0);
+        return (0, 0, Stats::default());
     };
     for i in 0..STEPS {
         attempted = i + 1;
@@ -662,13 +662,12 @@ fn crash_workload(fs: Arc<FaultFs>, opts: &Options) -> (u32, u32, u64) {
             break;
         }
     }
-    (durable, attempted, db.stats().blob_bytes_relocated)
+    (durable, attempted, db.stats())
 }
 
 /// Runs [`crash_workload`] with power lost at every sync point and checks
-/// what a reopen finds. Returns the blob bytes the uninterrupted run
-/// relocated.
-fn crash_at_every_sync_point(opts: &Options) -> u64 {
+/// what a reopen finds. Returns the statistics of the uninterrupted run.
+fn crash_at_every_sync_point(opts: &Options) -> Stats {
     let fault_fs = |inner: Arc<MemFs>, syncs: usize| {
         Arc::new(FaultFs {
             inner,
@@ -681,7 +680,7 @@ fn crash_at_every_sync_point(opts: &Options) -> u64 {
     };
     let probe = Arc::new(MemFs::new());
     let fs = fault_fs(probe.clone(), usize::MAX);
-    let (durable, attempted, relocated) = crash_workload(fs.clone(), opts);
+    let (durable, attempted, stats) = crash_workload(fs.clone(), opts);
     assert_eq!((durable, attempted), (STEPS, STEPS));
     let total = fs.power.syncs_seen.load(Ordering::SeqCst);
     let probe: Arc<dyn FileSystem> = probe;
@@ -724,7 +723,7 @@ fn crash_at_every_sync_point(opts: &Options) -> u64 {
             );
         }
     }
-    relocated
+    stats
 }
 
 /// A crash at any sync point, including between a flush's blob sync, table
@@ -737,7 +736,7 @@ fn crashes_at_every_sync_point_lose_nothing_and_leave_no_orphans() {
         blob_gc_force_threshold: 1.0,
         ..opts(Some(16))
     };
-    assert_eq!(crash_at_every_sync_point(&gc_off), 0);
+    assert_eq!(crash_at_every_sync_point(&gc_off).blob_bytes_relocated, 0);
 }
 
 /// The same for compactions that relocate values: a crash with the new blob
@@ -750,7 +749,24 @@ fn crashes_during_blob_garbage_collection_lose_nothing_and_leave_no_orphans() {
         blob_gc_force_threshold: 0.2,
         ..opts(Some(16))
     };
-    assert!(crash_at_every_sync_point(&gc) > 0, "the workload relocates");
+    let stats = crash_at_every_sync_point(&gc);
+    assert!(stats.blob_bytes_relocated > 0, "the workload relocates");
+}
+
+/// The same with compactions split into parallel ranges, so that a crash can
+/// find several tables and blob files of one compaction part-written.
+#[test]
+fn crashes_during_subcompactions_lose_nothing_and_leave_no_orphans() {
+    let split = Options {
+        blob_gc_age_cutoff: 1.0,
+        blob_gc_force_threshold: 0.2,
+        target_file_size: 256,
+        max_subcompactions: 4,
+        ..opts(Some(80))
+    };
+    let stats = crash_at_every_sync_point(&split);
+    assert!(stats.subcompactions > 0, "the workload splits");
+    assert!(stats.blob_bytes_relocated > 0, "the workload relocates");
 }
 
 // ---- Garbage collection ----
@@ -758,7 +774,7 @@ fn crashes_during_blob_garbage_collection_lose_nothing_and_leave_no_orphans() {
 /// Garbage accounting is exact while nothing has failed: each blob record is
 /// named by exactly one table entry until it becomes garbage, so every live
 /// blob file's records are either referenced or counted as garbage.
-fn check_garbage(db: &Db) {
+pub(crate) fn check_garbage(db: &Db) {
     use crate::blob_file::{FOOTER_SIZE, HEADER_SIZE};
     let (version, _) = db.inner.current_version();
     let mut referenced: BTreeMap<u64, u64> = BTreeMap::new();
