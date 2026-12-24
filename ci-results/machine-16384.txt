@@ -1,0 +1,8 @@
+7.0.0-1021-aws
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) 6975P-C
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       1.6Gi        11Gi        47Mi       2.3Gi        13Gi
+Swap:          3.0Gi          0B       3.0Gi
+Filesystem           Type  Size  Used Avail Use% Mounted on
+/dev/mapper/cow-root ext4  145G   56G   90G  39% /

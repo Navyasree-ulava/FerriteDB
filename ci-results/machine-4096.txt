@@ -1,0 +1,9 @@
+7.0.0-1024-azure
+CPU(s):                                  4
+Model name:                              INTEL(R) XEON(R) PLATINUM 8573C
+CPU(s) scaling MHz:                      132%
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       1.8Gi        11Gi        45Mi       2.3Gi        13Gi
+Swap:          3.0Gi          0B       3.0Gi
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/root      ext4  145G   59G   86G  41% /
