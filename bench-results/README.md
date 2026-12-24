@@ -30,5 +30,9 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   fixed sleep. Not kept: p99 got worse and L0 backlog did not change.
 * [2026-12-23, Windows, NVMe](2026-12-23-windows-nvme-l0-first-attempt.md): compacting L0 first under backlog.
   Not kept: no change in backlog, throughput or p99.
+* [2026-12-24, Linux (GitHub runners)](2026-12-24-linux-ci-rocksdb.md): FerriteDB against
+  RocksDB. T2 not met; scans ahead, default write speed well behind.
+* [2026-12-24, Linux (GitHub runners)](2026-12-24-linux-ci-subcompaction.md): parallel
+  compaction. Not kept: no gain, losses on some overwrites.
 
 `python bench/summarize.py FILE.jsonl` prints the tables.
