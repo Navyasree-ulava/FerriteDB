@@ -3,10 +3,10 @@
 Status: commit 1 (timeline) is done. Commit 2 (proportional delay) was built
 and measured and **not kept**: it did not reduce the L0 backlog and made p99
 worse ([results](../bench-results/2026-12-23-windows-nvme-write-delay-attempt.md),
-branch `phase5-d2-delay`). Commit 3 (compact L0 first) was built and measured
+tag `attempt/write-delay`). Commit 3 (compact L0 first) was built and measured
 and **not kept either**: no change at all
-([results](../bench-results/2026-12-23-windows-nvme-l0-first-attempt.md), branch
-`phase5-d2-l0`). The backlog is limited by compaction throughput, so the next
+([results](../bench-results/2026-12-23-windows-nvme-l0-first-attempt.md), tag
+`attempt/l0-first`). The backlog is limited by compaction throughput, so the next
 idea, splitting a compaction across threads, was then built and measured on
 Linux and **not kept**
 ([results](../bench-results/2026-12-24-linux-ci-subcompaction.md)). Target T3 in the [roadmap](ROADMAP.md) is

@@ -1,6 +1,6 @@
 # Compacting L0 first: tried, not kept, 2026-12-23
 
-**Not a publishable result**, and a negative one. Branch `phase5-d2-l0`
+**Not a publishable result**, and a negative one. Tag `attempt/l0-first`
 (`a3e6284`) makes the single compaction thread take L0 ahead of any deeper level
 once L0 reaches the slowdown trigger (8 files). It was measured against `main`
 at `8b7b5e7` (the same build as the

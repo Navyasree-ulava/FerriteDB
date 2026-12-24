@@ -1,6 +1,6 @@
 # Proportional write delay: tried, not kept, 2026-12-23
 
-**Not a publishable result**, and a negative one. Branch `phase5-d2-delay`
+**Not a publishable result**, and a negative one. Tag `attempt/write-delay`
 (`bdca48c`) replaced the fixed 1 ms sleep in the write path with a delay
 proportional to the bytes written and to the compaction backlog (design in
 [WRITE-LATENCY.md](../docs/WRITE-LATENCY.md)). It was measured against `main` at
