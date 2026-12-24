@@ -10,11 +10,17 @@
 //! switched on with `--rocksdb-opt enable_blob_files=true min_blob_size=N`
 //! (blob GC is then on too, unless `enable_blob_gc=false`); the settings are
 //! recorded in the report as `rocksdb_opts`.
+//!
+//! `bloom_bits_per_key` and `block_cache_bytes` exist so a comparison can give
+//! RocksDB the same filters and cache FerriteDB has by default (10 and 64 MiB);
+//! RocksDB's own defaults have no bloom filter and a smaller cache.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch, WriteOptions};
+use rocksdb::{
+    BlockBasedOptions, Cache, DB, Direction, IteratorMode, Options, WriteBatch, WriteOptions,
+};
 
 use super::KvEngine;
 use crate::{BenchResult, Durability};
@@ -47,6 +53,21 @@ impl RocksDbEngine {
         }
         if let Some(v) = get("blob_gc_age_cutoff") {
             opts.set_blob_gc_age_cutoff(v.parse()?);
+        }
+        let bloom = get("bloom_bits_per_key");
+        let cache = get("block_cache_bytes");
+        if bloom.is_some() || cache.is_some() {
+            let mut table = BlockBasedOptions::default();
+            if let Some(v) = bloom {
+                let bits: f64 = v.parse()?;
+                if bits > 0.0 {
+                    table.set_bloom_filter(bits, false);
+                }
+            }
+            if let Some(v) = cache {
+                table.set_block_cache(&Cache::new_lru_cache(v.parse()?));
+            }
+            opts.set_block_based_table_factory(&table);
         }
         let db = DB::open(&opts, dir.join("rocksdb"))?;
         let mut write_opts = WriteOptions::default();

@@ -306,6 +306,19 @@ small extra load.
 9. **No cherry-picking:** publish the workloads where FerriteDB loses next to
    the ones where it wins.
 
+## Comparing with RocksDB (T2, T3)
+
+`bench/run-compare.sh` runs FerriteDB (with and without large-value storage)
+against RocksDB at its defaults, RocksDB "matched" (FerriteDB's default 10-bit
+bloom filters and 64 MiB block cache) and matched RocksDB with BlobDB.
+`python bench/summarize.py --versus rocksdb:block_cache_bytes=67108864,bloom_bits_per_key=10 OUT.jsonl`
+prints every configuration against the matched one.
+
+It runs on GitHub's Linux machines (`.github/workflows/compare.yml`; push a
+branch named `compare/<anything>`). Each run is limited to 1 GiB of memory with
+a 2 GiB dataset. These are shared virtual machines, so ratios between runs on
+one machine mean something and absolute numbers do not.
+
 ## Result files
 
 `bench-results/` holds JSON-lines files, one report per line, named

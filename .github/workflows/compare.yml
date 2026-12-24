@@ -1,0 +1,67 @@
+name: Compare with RocksDB
+
+# Run by pushing a branch named compare/<anything>, or by hand. The results and
+# logs are pushed to the branch compare-results/<run id>. Takes hours.
+on:
+  push:
+    branches: ["compare/**"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # One machine per value size: every ratio compares runs from one machine.
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        value: [1024, 4096, 16384]
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      - name: Describe the machine
+        run: |
+          mkdir -p ci-results
+          { uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; free -h; df -hT .; } \
+            > ci-results/machine-${{ matrix.value }}.txt
+      - name: Benchmark
+        timeout-minutes: 330
+        env:
+          VALUE_SIZES: ${{ matrix.value }}
+          MEMORY_MAX: 1G
+          REPS: 5
+        run: |
+          set -o pipefail
+          bench/run-compare.sh ci-results/compare-${{ matrix.value }}.jsonl 2>&1 \
+            | tee ci-results/log-${{ matrix.value }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compare-${{ matrix.value }}
+          path: ci-results/
+
+  publish:
+    needs: compare
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: ci-results
+          merge-multiple: true
+      - name: Push the results to their own branch
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git switch -c compare-results/${{ github.run_id }}
+          git add -f ci-results
+          git commit -m "Comparison results from run ${{ github.run_id }}"
+          git push origin HEAD

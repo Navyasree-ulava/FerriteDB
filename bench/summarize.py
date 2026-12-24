@@ -6,6 +6,12 @@ reports have no `threads` field; they were all single-threaded. Runs with
 
 Usage: python -B bench/summarize.py RESULTS.jsonl
        python bench/summarize.py --paired RESULTS.jsonl
+       python bench/summarize.py --versus BASELINE RESULTS.jsonl
+
+--versus compares every configuration, of any engine, against BASELINE, given
+as ENGINE or ENGINE:key=value,key=value (the engine options of the baseline
+runs), for example rocksdb:block_cache_bytes=67108864,bloom_bits_per_key=10.
+Runs are paired as in --paired.
 
 --paired prints, for every configuration that has a baseline of the same
 engine without overrides (e.g. ferritedb with blob_value_threshold against
@@ -60,6 +66,10 @@ def p99_us(r):
     return max(s["p99_ns"] for s in r["latency"].values()) / 1e3
 
 
+def p999_us(r):
+    return max(s["p999_ns"] for s in r["latency"].values()) / 1e3
+
+
 def space_amp(r):
     """Disk bytes per logical byte (keys x (key + value)). Overstated for
     fillrandom, whose repeated keys make the live data smaller."""
@@ -67,7 +77,7 @@ def space_amp(r):
     return r["disk_bytes"] / logical
 
 
-def paired(path):
+def paired(path, versus=None):
     runs = defaultdict(list)  # (group, label) -> runs in file order
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -76,6 +86,7 @@ def paired(path):
     metrics = [
         ("throughput", lambda r: r["throughput_ops_per_sec"]),
         ("p99", p99_us),
+        ("p99.9", p999_us),
         ("disk", lambda r: r["disk_bytes"]),
         ("space amp", space_amp),
         ("write amp", lambda r: r.get("write_amplification")),
@@ -88,6 +99,12 @@ def paired(path):
         runs.items(), key=lambda kv: (kv[0][0][0], kv[0][0][4] or 0, kv[0][1])
     ):
         base_name = label(rs[0], with_opts=False)
+        if versus:
+            engine, _, opts = versus.partition(":")
+            key = "rocksdb_opts" if engine == "rocksdb" else "ferrite_opts"
+            base_run = dict(rs[0], engine=engine, ferrite_opts=None, rocksdb_opts=None)
+            base_run[key] = dict(o.split("=", 1) for o in opts.split(",") if o)
+            base_name = label(base_run)
         if name == base_name or (group, base_name) not in runs:
             continue  # the baseline itself, or nothing to compare against
         base = runs[group, base_name]
@@ -211,6 +228,8 @@ def main(path):
 if __name__ == "__main__":
     if sys.argv[1] == "--timeline":
         timeline(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else -1)
+    elif sys.argv[1] == "--versus":
+        paired(sys.argv[3], versus=sys.argv[2])
     elif sys.argv[1] == "--paired":
         paired(sys.argv[2])
     else:

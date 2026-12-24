@@ -127,9 +127,15 @@ pub fn parse_rocksdb_opts(args: &[String]) -> BenchResult<BTreeMap<String, Strin
                 .parse::<bool>()
                 .map_err(|_| bad("true or false"))?
                 .to_string(),
-            "min_blob_size" => value
+            "min_blob_size" | "block_cache_bytes" => value
                 .parse::<u64>()
                 .map_err(|_| bad("a number of bytes"))?
+                .to_string(),
+            "bloom_bits_per_key" => value
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(|| bad("a number of bits, 0 or more"))?
                 .to_string(),
             "blob_gc_age_cutoff" => value
                 .parse::<f64>()
@@ -140,7 +146,8 @@ pub fn parse_rocksdb_opts(args: &[String]) -> BenchResult<BTreeMap<String, Strin
             _ => {
                 return Err(format!(
                     "--rocksdb-opt: unknown key {key:?}; expected enable_blob_files, \
-                     min_blob_size, enable_blob_gc or blob_gc_age_cutoff"
+                     min_blob_size, enable_blob_gc, blob_gc_age_cutoff, \
+                     bloom_bits_per_key or block_cache_bytes"
                 )
                 .into());
             }
