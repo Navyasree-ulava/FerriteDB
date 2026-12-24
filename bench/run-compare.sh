@@ -10,7 +10,10 @@
 # Usage: bench/run-compare.sh OUT.jsonl      (from the repository root, Linux)
 #   then: python3 bench/summarize.py --versus "$MATCHED" OUT.jsonl
 #
-# Environment: VALUE_SIZES, WORKLOADS, REPS, DATA_MB, MEMORY_MAX. With
+# CONFIG_SET=subcompaction instead compares FerriteDB with 1, 2 and 4
+# compaction threads, with large-value storage off and on.
+#
+# Environment: CONFIG_SET, VALUE_SIZES, WORKLOADS, REPS, DATA_MB, MEMORY_MAX. With
 # MEMORY_MAX set (e.g. 1G) every run is put in a cgroup of that size (needs
 # sudo and systemd), so that a dataset larger than the limit is really read
 # from disk and not from the page cache.
@@ -58,6 +61,15 @@ configs=(
     "rocksdb $(rocks "$matched")"
     "rocksdb $(rocks "$matched,enable_blob_files=true,min_blob_size=$threshold")"
 )
+
+if [ "${CONFIG_SET:-compare}" = subcompaction ]; then
+    configs=()
+    for blob in "" " --ferrite-opt blob_value_threshold=$threshold"; do
+        for n in 1 2 4; do
+            configs+=("ferritedb$blob --ferrite-opt max_subcompactions=$n")
+        done
+    done
+fi
 
 run() { # value_size workload engine [extra flags...]
     local vs=$1 workload=$2 engine=$3

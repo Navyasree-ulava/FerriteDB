@@ -35,6 +35,10 @@ jobs:
           VALUE_SIZES: ${{ matrix.value }}
           MEMORY_MAX: 1G
           REPS: 5
+          # A branch with "subcompaction" in its name compares compaction
+          # thread counts on the write workloads instead.
+          CONFIG_SET: ${{ contains(github.ref_name, 'subcompaction') && 'subcompaction' || 'compare' }}
+          WORKLOADS: ${{ contains(github.ref_name, 'subcompaction') && 'fillrandom overwrite' || 'fillrandom overwrite readrandom scan' }}
         run: |
           set -o pipefail
           bench/run-compare.sh ci-results/compare-${{ matrix.value }}.jsonl 2>&1 \
