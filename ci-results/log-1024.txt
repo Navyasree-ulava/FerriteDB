@@ -1,0 +1,406 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m Downloading[0m crates ...
+[1m[92m  Downloaded[0m anstyle-query v1.1.6
+[1m[92m  Downloaded[0m anstream v1.0.1
+[1m[92m  Downloaded[0m anstyle v1.0.15
+[1m[92m  Downloaded[0m anstyle-parse v1.0.1
+[1m[92m  Downloaded[0m byteorder-lite v0.1.0
+[1m[92m  Downloaded[0m autocfg v1.5.1
+[1m[92m  Downloaded[0m aho-corasick v1.1.5
+[1m[92m  Downloaded[0m byteorder v1.5.1
+[1m[92m  Downloaded[0m fastrand v2.5.0
+[1m[92m  Downloaded[0m clap_lex v1.1.2
+[1m[92m  Downloaded[0m byteview v0.10.2
+[1m[92m  Downloaded[0m tempfile v3.27.0
+[1m[92m  Downloaded[0m colorchoice v1.0.6
+[1m[92m  Downloaded[0m errno v0.3.15
+[1m[92m  Downloaded[0m itoa v1.0.19
+[1m[92m  Downloaded[0m heed-traits v0.20.0
+[1m[92m  Downloaded[0m doxygen-rs v0.4.2
+[1m[92m  Downloaded[0m cfg-if v1.0.5
+[1m[92m  Downloaded[0m enum_dispatch v0.3.13
+[1m[92m  Downloaded[0m instant v0.1.13
+[1m[92m  Downloaded[0m twox-hash v2.1.5
+[1m[92m  Downloaded[0m sfa v1.0.0
+[1m[92m  Downloaded[0m page_size v0.6.0
+[1m[92m  Downloaded[0m compare v0.0.6
+[1m[92m  Downloaded[0m heck v0.5.0
+[1m[92m  Downloaded[0m heed-types v0.21.0
+[1m[92m  Downloaded[0m phf_generator v0.11.3
+[1m[92m  Downloaded[0m equivalent v1.0.3
+[1m[92m  Downloaded[0m synchronoise v1.0.1
+[1m[92m  Downloaded[0m phf_shared v0.11.3
+[1m[92m  Downloaded[0m fxhash v0.2.1
+[1m[92m  Downloaded[0m rustc-hash v2.1.3
+[1m[92m  Downloaded[0m scopeguard v1.2.0
+[1m[92m  Downloaded[0m is_terminal_polyfill v1.70.2
+[1m[92m  Downloaded[0m bitflags v2.13.2
+[1m[92m  Downloaded[0m cexpr v0.6.0
+[1m[92m  Downloaded[0m interval-heap v0.0.5
+[1m[92m  Downloaded[0m quote v1.0.47
+[1m[92m  Downloaded[0m rand_core v0.6.4
+[1m[92m  Downloaded[0m lock_api v0.4.14
+[1m[92m  Downloaded[0m glob v0.3.4
+[1m[92m  Downloaded[0m self_cell v1.3.0
+[1m[92m  Downloaded[0m crossbeam-queue v0.3.14
+[1m[92m  Downloaded[0m pkg-config v0.3.34
+[1m[92m  Downloaded[0m rustflags v0.1.7
+[1m[92m  Downloaded[0m parking_lot_core v0.8.6
+[1m[92m  Downloaded[0m phf v0.11.3
+[1m[92m  Downloaded[0m rustversion v1.0.23
+[1m[92m  Downloaded[0m siphasher v1.0.4
+[1m[92m  Downloaded[0m strsim v0.11.1
+[1m[92m  Downloaded[0m utf8parse v0.2.2
+[1m[92m  Downloaded[0m jobserver v0.1.35
+[1m[92m  Downloaded[0m phf_macros v0.11.3
+[1m[92m  Downloaded[0m fs2 v0.4.3
+[1m[92m  Downloaded[0m libloading v0.8.9
+[1m[92m  Downloaded[0m dashmap v6.2.1
+[1m[92m  Downloaded[0m varint-rs v2.2.1
+[1m[92m  Downloaded[0m crossbeam-utils v0.8.23
+[1m[92m  Downloaded[0m either v1.19.0
+[1m[92m  Downloaded[0m find-msvc-tools v0.1.17
+[1m[92m  Downloaded[0m arc-swap v1.9.5
+[1m[92m  Downloaded[0m parking_lot_core v0.9.12
+[1m[92m  Downloaded[0m once_cell v1.21.4
+[1m[92m  Downloaded[0m zmij v1.0.23
+[1m[92m  Downloaded[0m shlex v2.0.1
+[1m[92m  Downloaded[0m xxhash-rust v0.8.21
+[1m[92m  Downloaded[0m shlex v1.3.0
+[1m[92m  Downloaded[0m lz4_flex v0.13.2
+[1m[92m  Downloaded[0m smallvec v1.16.6
+[1m[92m  Downloaded[0m parking_lot v0.11.2
+[1m[92m  Downloaded[0m clang-sys v1.9.1
+[1m[92m  Downloaded[0m clap_derive v4.6.9
+[1m[92m  Downloaded[0m crossbeam-skiplist v0.1.3
+[1m[92m  Downloaded[0m getrandom v0.4.3
+[1m[92m  Downloaded[0m serde_derive v1.0.230
+[1m[92m  Downloaded[0m num-traits v0.2.19
+[1m[92m  Downloaded[0m log v0.4.35
+[1m[92m  Downloaded[0m quick_cache v0.6.24
+[1m[92m  Downloaded[0m clap v4.6.10
+[1m[92m  Downloaded[0m proc-macro2 v1.0.107
+[1m[92m  Downloaded[0m crc32fast v1.5.6
+[1m[92m  Downloaded[0m serde_core v1.0.230
+[1m[92m  Downloaded[0m flume v0.12.0
+[1m[92m  Downloaded[0m crossbeam-epoch v0.9.21
+[1m[92m  Downloaded[0m rand v0.8.8
+[1m[92m  Downloaded[0m fjall v3.1.13
+[1m[92m  Downloaded[0m heed v0.23.1
+[1m[92m  Downloaded[0m spin v0.9.9
+[1m[92m  Downloaded[0m memchr v2.8.3
+[1m[92m  Downloaded[0m minimal-lexical v0.2.1
+[1m[92m  Downloaded[0m serde v1.0.230
+[1m[92m  Downloaded[0m unicode-ident v1.0.27
+[1m[92m  Downloaded[0m nom v7.1.3
+[1m[92m  Downloaded[0m hashbrown v0.14.5
+[1m[92m  Downloaded[0m hashbrown v0.16.1
+[1m[92m  Downloaded[0m itertools v0.13.0
+[1m[92m  Downloaded[0m serde_json v1.0.157
+[1m[92m  Downloaded[0m regex v1.13.2
+[1m[92m  Downloaded[0m clap_builder v4.6.10
+[1m[92m  Downloaded[0m lmdb-master-sys v0.2.6
+[1m[92m  Downloaded[0m cc v1.13.0
+[1m[92m  Downloaded[0m lsm-tree v3.1.10
+[1m[92m  Downloaded[0m rocksdb v0.25.0
+[1m[92m  Downloaded[0m bindgen v0.72.1
+[1m[92m  Downloaded[0m hdrhistogram v7.5.4
+[1m[92m  Downloaded[0m regex-syntax v0.8.12
+[1m[92m  Downloaded[0m lz4-sys v1.11.1+lz4-1.10.0
+[1m[92m  Downloaded[0m rustix v1.1.6
+[1m[92m  Downloaded[0m redb v5.0.1
+[1m[92m  Downloaded[0m bzip2-sys v0.1.13+1.0.8
+[1m[92m  Downloaded[0m vcpkg v0.2.15
+[1m[92m  Downloaded[0m syn v3.0.10
+[1m[92m  Downloaded[0m regex-automata v0.4.19
+[1m[92m  Downloaded[0m syn v2.0.119
+[1m[92m  Downloaded[0m libc v0.2.191
+[1m[92m  Downloaded[0m libz-sys v1.1.33
+[1m[92m  Downloaded[0m sled v0.34.7
+[1m[92m  Downloaded[0m linux-raw-sys v0.12.1
+[1m[92m  Downloaded[0m librocksdb-sys v0.19.0+11.8.1
+[1m[92m   Compiling[0m libc v0.2.191
+[1m[92m   Compiling[0m proc-macro2 v1.0.107
+[1m[92m   Compiling[0m unicode-ident v1.0.27
+[1m[92m   Compiling[0m quote v1.0.47
+[1m[92m   Compiling[0m find-msvc-tools v0.1.17
+[1m[92m   Compiling[0m shlex v2.0.1
+[1m[92m   Compiling[0m cfg-if v1.0.5
+[1m[92m   Compiling[0m crossbeam-utils v0.8.23
+[1m[92m   Compiling[0m serde_core v1.0.230
+[1m[92m   Compiling[0m syn v2.0.119
+[1m[92m   Compiling[0m jobserver v0.1.35
+[1m[92m   Compiling[0m rand_core v0.6.4
+[1m[92m   Compiling[0m siphasher v1.0.4
+[1m[92m   Compiling[0m glob v0.3.4
+[1m[92m   Compiling[0m cc v1.13.0
+[1m[92m   Compiling[0m phf_shared v0.11.3
+[1m[92m   Compiling[0m clang-sys v1.9.1
+[1m[92m   Compiling[0m rand v0.8.8
+[1m[92m   Compiling[0m phf_generator v0.11.3
+[1m[92m   Compiling[0m minimal-lexical v0.2.1
+[1m[92m   Compiling[0m regex-syntax v0.8.12
+[1m[92m   Compiling[0m memchr v2.8.3
+[1m[92m   Compiling[0m scopeguard v1.2.0
+[1m[92m   Compiling[0m lock_api v0.4.14
+[1m[92m   Compiling[0m libloading v0.8.9
+[1m[92m   Compiling[0m nom v7.1.3
+[1m[92m   Compiling[0m regex-automata v0.4.19
+[1m[92m   Compiling[0m either v1.19.0
+[1m[92m   Compiling[0m crossbeam-epoch v0.9.21
+[1m[92m   Compiling[0m twox-hash v2.1.5
+[1m[92m   Compiling[0m smallvec v1.16.6
+[1m[92m   Compiling[0m bindgen v0.72.1
+[1m[92m   Compiling[0m lz4_flex v0.13.2
+[1m[92m   Compiling[0m phf_macros v0.11.3
+[1m[92m   Compiling[0m itertools v0.13.0
+[1m[92m   Compiling[0m cexpr v0.6.0
+[1m[92m   Compiling[0m phf v0.11.3
+[1m[92m   Compiling[0m regex v1.13.2
+[1m[92m   Compiling[0m bitflags v2.13.2
+[1m[92m   Compiling[0m lz4-sys v1.11.1+lz4-1.10.0
+[1m[92m   Compiling[0m shlex v1.3.0
+[1m[92m   Compiling[0m ferrite-core v0.1.0 (/home/runner/work/FerriteDB/FerriteDB/crates/ferrite-core)
+[1m[92m   Compiling[0m once_cell v1.21.4
+[1m[92m   Compiling[0m getrandom v0.4.3
+[1m[92m   Compiling[0m rustix v1.1.6
+[1m[92m   Compiling[0m rustc-hash v2.1.3
+[1m[92m   Compiling[0m byteorder v1.5.1
+[1m[92m   Compiling[0m rustversion v1.0.23
+[1m[92m   Compiling[0m doxygen-rs v0.4.2
+[1m[92m   Compiling[0m syn v3.0.10
+[1m[92m   Compiling[0m parking_lot_core v0.9.12
+[1m[92m   Compiling[0m log v0.4.35
+[1m[92m   Compiling[0m utf8parse v0.2.2
+[1m[92m   Compiling[0m linux-raw-sys v0.12.1
+[1m[92m   Compiling[0m parking_lot_core v0.8.6
+[1m[92m   Compiling[0m autocfg v1.5.1
+[1m[92m   Compiling[0m rustflags v0.1.7
+[1m[92m   Compiling[0m num-traits v0.2.19
+[1m[92m   Compiling[0m anstyle-parse v1.0.1
+[1m[92m   Compiling[0m lmdb-master-sys v0.2.6
+[1m[92m   Compiling[0m instant v0.1.13
+[1m[92m   Compiling[0m zmij v1.0.23
+[1m[92m   Compiling[0m crc32fast v1.5.6
+[1m[92m   Compiling[0m compare v0.0.6
+[1m[92m   Compiling[0m ferrite-cache v0.1.0 (/home/runner/work/FerriteDB/FerriteDB/crates/ferrite-cache)
+[1m[92m   Compiling[0m is_terminal_polyfill v1.70.2
+[1m[92m   Compiling[0m byteorder-lite v0.1.0
+[1m[92m   Compiling[0m colorchoice v1.0.6
+[1m[92m   Compiling[0m equivalent v1.0.3
+[1m[92m   Compiling[0m fastrand v2.5.0
+[1m[92m   Compiling[0m hashbrown v0.16.1
+[1m[92m   Compiling[0m xxhash-rust v0.8.21
+[1m[92m   Compiling[0m anstyle v1.0.15
+[1m[92m   Compiling[0m librocksdb-sys v0.19.0+11.8.1
+[1m[92m   Compiling[0m anstyle-query v1.1.6
+[1m[92m   Compiling[0m anstream v1.0.1
+[1m[92m   Compiling[0m quick_cache v0.6.24
+[1m[92m   Compiling[0m sfa v1.0.0
+[1m[92m   Compiling[0m tempfile v3.27.0
+[1m[92m   Compiling[0m enum_dispatch v0.3.13
+[1m[92m   Compiling[0m ferrite-sstable v0.1.0 (/home/runner/work/FerriteDB/FerriteDB/crates/ferrite-sstable)
+[1m[92m   Compiling[0m interval-heap v0.0.5
+[1m[92m   Compiling[0m arc-swap v1.9.5
+[1m[92m   Compiling[0m crossbeam-skiplist v0.1.3
+[1m[92m   Compiling[0m ferrite-wal v0.1.0 (/home/runner/work/FerriteDB/FerriteDB/crates/ferrite-wal)
+[1m[92m   Compiling[0m ferrite-memtable v0.1.0 (/home/runner/work/FerriteDB/FerriteDB/crates/ferrite-memtable)
+[1m[92m   Compiling[0m spin v0.9.9
+[1m[92m   Compiling[0m crossbeam-queue v0.3.14
+[1m[92m   Compiling[0m serde v1.0.230
+[1m[92m   Compiling[0m hashbrown v0.14.5
+[1m[92m   Compiling[0m varint-rs v2.2.1
+[1m[92m   Compiling[0m strsim v0.11.1
+[1m[92m   Compiling[0m self_cell v1.3.0
+[1m[92m   Compiling[0m heck v0.5.0
+[1m[92m   Compiling[0m byteview v0.10.2
+[1m[92m   Compiling[0m heed-traits v0.20.0
+[1m[92m   Compiling[0m redb v5.0.1
+[1m[92m   Compiling[0m serde_json v1.0.157
+[1m[92m   Compiling[0m heed v0.23.1
+[1m[92m   Compiling[0m clap_lex v1.1.2
+[1m[92m   Compiling[0m lsm-tree v3.1.10
+[1m[92m   Compiling[0m clap_builder v4.6.10
+[1m[92m   Compiling[0m heed-types v0.21.0
+[1m[92m   Compiling[0m clap_derive v4.6.9
+[1m[92m   Compiling[0m dashmap v6.2.1
+[1m[92m   Compiling[0m synchronoise v1.0.1
+[1m[92m   Compiling[0m flume v0.12.0
+[1m[92m   Compiling[0m ferrite-lsm v0.1.0 (/home/runner/work/FerriteDB/FerriteDB/crates/ferrite-lsm)
+[1m[92m   Compiling[0m parking_lot v0.11.2
+[1m[92m   Compiling[0m serde_derive v1.0.230
+[1m[92m   Compiling[0m fxhash v0.2.1
+[1m[92m   Compiling[0m page_size v0.6.0
+[1m[92m   Compiling[0m fs2 v0.4.3
+[1m[92m   Compiling[0m itoa v1.0.19
+[1m[92m   Compiling[0m sled v0.34.7
+[1m[92m   Compiling[0m hdrhistogram v7.5.4
+[1m[92m   Compiling[0m ferritedb v0.1.0 (/home/runner/work/FerriteDB/FerriteDB/crates/ferritedb)
+[1m[92m   Compiling[0m fjall v3.1.13
+[1m[92m   Compiling[0m clap v4.6.10
+[1m[92m   Compiling[0m rocksdb v0.25.0
+[1m[92m   Compiling[0m ferrite-bench v0.1.0 (/home/runner/work/FerriteDB/FerriteDB/bench/ferrite-bench)
+[1m[92m    Finished[0m `release` profile [optimized + debuginfo] target(s) in 9m 40s
+btreemap   in-memory BTreeMap behind a RwLock; validates the harness, not an engine
+ferritedb  FerriteDB: LSM, leveled compaction, bloom filters, block cache
+fjall      fjall 3: LSM, pure Rust
+lmdb       LMDB via heed 0.23: copy-on-write B+tree, C
+redb       redb 5: copy-on-write B+tree, pure Rust
+sled       sled 0.34: lock-free B-link tree, pure Rust
+rocksdb    RocksDB via rust-rocksdb 0.25: LSM, C++
+repetition 1/5
+07:42:37 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:43:17 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:43:41 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:44:05 rocksdb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:44:28 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:45:09 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:46:14 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:47:04 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:47:44 rocksdb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:48:26 ferritedb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:49:27 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:49:49 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:50:02 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:50:14 rocksdb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:50:26 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+repetition 2/5
+07:50:49 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:51:09 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:51:29 rocksdb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:51:53 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:52:29 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:52:57 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:53:37 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:54:09 rocksdb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:54:35 ferritedb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:55:31 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:56:17 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:56:29 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:56:41 rocksdb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:56:53 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:57:15 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+repetition 3/5
+07:57:37 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:57:57 rocksdb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:58:16 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:58:48 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:59:16 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+07:59:35 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:00:07 rocksdb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:00:39 ferritedb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:01:34 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:02:20 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:02:57 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:03:08 rocksdb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:03:20 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:03:40 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:04:02 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+repetition 4/5
+08:04:13 rocksdb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:04:32 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:05:03 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:05:29 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:05:49 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:06:09 rocksdb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:06:41 ferritedb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:07:36 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:08:21 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:08:58 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:09:29 rocksdb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:09:41 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:10:01 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:10:22 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:10:33 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+repetition 5/5
+08:10:45 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:11:17 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:11:43 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:12:03 ferritedb fillrandom value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:12:22 rocksdb fillrandom value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:12:40 ferritedb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:13:34 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:14:20 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:14:57 ferritedb overwrite value=1024 keys=2064888 ops=2064888 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:15:28 rocksdb overwrite value=1024 keys=2064888 ops=2064888 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:16:00 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:16:21 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:16:42 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:16:53 ferritedb ycsb-a value=1024 keys=2064888 ops=200000 --ferrite-opt blob_value_threshold=512 --ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+08:17:05 rocksdb ycsb-a value=1024 keys=2064888 ops=200000 
+appended JSON report to /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
+done: python3 bench/summarize.py --versus rocksdb:block_cache_bytes=67108864,bloom_bits_per_key=10 /home/runner/work/FerriteDB/FerriteDB/ci-results/compare-1024.jsonl
