@@ -4,13 +4,19 @@ An embedded key-value storage engine written from scratch in Rust: an
 LSM-tree with its own write-ahead log, memtable, SSTable format, compaction
 and MVCC. No existing database engine is used internally.
 
-> **Status: Phase 3 of [the roadmap](docs/ROADMAP.md) complete.** Reads,
-> writes, range scans, crash recovery, leveled compaction, bloom filters and
-> a block cache work and are tested. Concurrent writers share WAL writes
-> through group commit and insert into the memtable in parallel; flushes and
-> compactions run on background threads, and writers are slowed when
-> compaction falls behind. Snapshots and transactions (Phase 4) are in
-> progress. Not ready for production use.
+> **Status: Phases 0-4 of [the roadmap](docs/ROADMAP.md) are complete and
+> Phase 5 (optimization) is in progress. Not ready for production use.**
+
+What works, with tests:
+
+- Writes through a write-ahead log with group commit, `Sync` or `Buffered`
+  durability, and crash recovery
+- A lock-free skiplist memtable with parallel inserts
+- SSTables with bloom filters, a block cache, leveled compaction on background
+  threads
+- Range scans, snapshots and optimistic transactions
+- Optional LZ4 block compression and optional separate storage for large values
+  (both off by default)
 
 ```rust
 use ferritedb::{Db, Options};
@@ -43,6 +49,27 @@ txn.commit()?;
 Isolation is snapshot isolation: only keys that are written or read with
 `get_for_update` are checked for conflicts, so plain reads allow write skew.
 
+## Performance
+
+Measured against RocksDB on GitHub's shared Linux runners (4 vCPU, 2 GiB of
+data, 1 GiB memory limit, buffered writes, one client thread, 5 repetitions).
+The figures are FerriteDB's speed divided by RocksDB's, so below 1.0 means
+FerriteDB is slower.
+
+| Workload, values of 1-16 KiB | FerriteDB / RocksDB |
+|---|---|
+| Random inserts and overwrites, both at default settings | **0.5-0.7** |
+| Random inserts, both storing large values separately | **0.84-0.88** |
+| Point reads, default settings | about 1 (within 10%) |
+| Range scans, default settings | 1.3-1.7 |
+
+The roadmap's goals of beating RocksDB on large-value writes and on write tail
+latency are **not met**. Virtual machines are noisy, some 16 KiB RocksDB runs
+did not finish, and small values were not compared with RocksDB. Read the
+[full tables and caveats](bench-results/2026-12-24-linux-ci-rocksdb.md) before
+quoting any of this. Every result, including the experiments that failed, is in
+[bench-results](bench-results/README.md).
+
 ## Layout
 
 | Crate | Purpose |
@@ -57,6 +84,8 @@ Isolation is snapshot isolation: only keys that are written or read with
 | `bench/ferrite-bench` | reproducible comparison harness (RocksDB, redb, sled, ...) |
 
 Design notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Testing (fault injection, crash loop, Miri, Loom):
+[docs/TESTING.md](docs/TESTING.md).
 Benchmark methodology: [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
 
 ## Building
