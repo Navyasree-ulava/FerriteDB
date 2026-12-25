@@ -33,8 +33,13 @@ jobs:
         timeout-minutes: 330
         env:
           VALUE_SIZES: ${{ matrix.value }}
-          MEMORY_MAX: 1G
+          # A branch with "triggers" in its name compares write stall
+          # thresholds, any other the RocksDB comparison. "triggers" gets 2 GiB because
+          # RocksDB was killed at 1 GiB with 16 KiB values.
+          MEMORY_MAX: ${{ contains(github.ref_name, 'triggers') && '2G' || '1G' }}
           REPS: 5
+          CONFIG_SET: ${{ contains(github.ref_name, 'triggers') && 'triggers' || 'compare' }}
+          WORKLOADS: ${{ contains(github.ref_name, 'triggers') && 'fillrandom overwrite ycsb-a' || 'fillrandom overwrite readrandom scan' }}
         run: |
           set -o pipefail
           bench/run-compare.sh ci-results/compare-${{ matrix.value }}.jsonl 2>&1 \

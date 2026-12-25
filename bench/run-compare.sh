@@ -59,6 +59,14 @@ configs=(
     "rocksdb $(rocks "$matched,enable_blob_files=true,min_blob_size=$threshold")"
 )
 
+# CONFIG_SET=triggers: does FerriteDB write slowly because it stalls writers at
+# 8/12 L0 files where RocksDB waits for 20/36?
+if [ "${CONFIG_SET:-compare}" = triggers ]; then
+    late="--ferrite-opt level0_slowdown_writes_trigger=20 --ferrite-opt level0_stop_writes_trigger=36"
+    blob="--ferrite-opt blob_value_threshold=$threshold"
+    configs=("ferritedb" "ferritedb $late" "ferritedb $blob" "ferritedb $blob $late" "rocksdb")
+fi
+
 run() { # value_size workload engine [extra flags...]
     local vs=$1 workload=$2 engine=$3
     shift 3
@@ -67,6 +75,7 @@ run() { # value_size workload engine [extra flags...]
     case $workload in
         overwrite) extra=(--settle --interval-ms 100) ;;
         readrandom) if (( ops > 100000 )); then ops=100000; fi; extra=(--settle) ;;
+        ycsb-a) if (( ops > 200000 )); then ops=200000; fi; extra=(--settle) ;;
         scan) ops=2000; extra=(--settle --scan-len 20) ;;
     esac
     echo "$(date +%T) $engine $workload value=$vs keys=$keys ops=$ops $*"

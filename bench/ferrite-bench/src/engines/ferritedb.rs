@@ -59,6 +59,19 @@ fn set_option(options: &mut Options, key: &str, value: &str) -> BenchResult<Stri
             options.write_buffer_size = v;
             Ok(v.to_string())
         }
+        "level0_slowdown_writes_trigger" | "level0_stop_writes_trigger" => {
+            let v: usize = value
+                .parse()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| bad("a positive number of files"))?;
+            if key == "level0_slowdown_writes_trigger" {
+                options.level0_slowdown_writes_trigger = v;
+            } else {
+                options.level0_stop_writes_trigger = v;
+            }
+            Ok(v.to_string())
+        }
         "compression" => {
             options.compression = match value {
                 "none" => CompressionType::None,
@@ -89,7 +102,8 @@ fn set_option(options: &mut Options, key: &str, value: &str) -> BenchResult<Stri
         _ => Err(format!(
             "--ferrite-opt: unknown key {key:?}; expected concurrent_memtable_writes, \
              block_cache_bytes, write_buffer_size, compression, blob_value_threshold, \
-             blob_gc_age_cutoff or blob_gc_force_threshold"
+             blob_gc_age_cutoff, blob_gc_force_threshold, \
+             level0_slowdown_writes_trigger or level0_stop_writes_trigger"
         )
         .into()),
     }
