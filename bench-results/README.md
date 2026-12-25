@@ -34,5 +34,7 @@ here are in [docs/BENCHMARKING.md](../docs/BENCHMARKING.md#result-files).
   RocksDB. T2 not met; scans ahead, default write speed well behind.
 * [2026-12-24, Linux (GitHub runners)](2026-12-24-linux-ci-subcompaction.md): parallel
   compaction. Not kept: no gain, losses on some overwrites.
+* [2026-12-25, Linux (GitHub runners)](2026-12-25-linux-ci-stall-thresholds.md): write stall thresholds.
+  Stalling later is faster for writes and explains part of the RocksDB gap.
 
 `python bench/summarize.py FILE.jsonl` prints the tables.

@@ -58,10 +58,15 @@ FerriteDB is slower.
 
 | Workload, values of 1-16 KiB | FerriteDB / RocksDB |
 |---|---|
-| Random inserts and overwrites, both at default settings | **0.5-0.7** |
+| Random inserts and overwrites, both at default settings | **0.4-0.7** |
 | Random inserts, both storing large values separately | **0.84-0.88** |
 | Point reads, default settings | about 1 (within 10%) |
 | Range scans, default settings | 1.3-1.7 |
+
+The write figure at default settings was 0.5-0.7 with a 1 GiB memory limit and
+0.4-0.6 with 2 GiB
+([second run](bench-results/2026-12-25-linux-ci-stall-thresholds.md)). Part of
+it is that FerriteDB stalls writers sooner than RocksDB does.
 
 The roadmap's goals of beating RocksDB on large-value writes and on write tail
 latency are **not met**. Virtual machines are noisy, some 16 KiB RocksDB runs
