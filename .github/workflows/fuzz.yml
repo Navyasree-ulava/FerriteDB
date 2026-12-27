@@ -1,0 +1,43 @@
+name: Fuzz
+
+# Feeds random and damaged bytes to the code that reads database files. A
+# failing input is printed, base64, in the job's error annotations.
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "fuzz/**", ".github/workflows/fuzz.yml"]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wal, wal_fragments, write_batch, manifest, block, table]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: |
+          set -o pipefail
+          cargo +nightly fuzz run ${{ matrix.target }} -- \
+            -max_total_time=180 -timeout=10 -rss_limit_mb=2048 2>&1 | tee fuzz.log
+      - name: Report the failing input
+        if: failure()
+        run: |
+          grep -m3 -A2 -E "panicked at|ERROR:|SUMMARY:" fuzz.log | head -12 | tr '\n' ' ' \
+            | sed 's/^/::error title=crash::/'
+          echo
+          for f in fuzz/artifacts/${{ matrix.target }}/*; do
+            [ -f "$f" ] && echo "::error title=input $(basename "$f")::$(head -c 3000 "$f" | base64 -w0)"
+          done

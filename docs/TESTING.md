@@ -29,6 +29,18 @@ purpose. After `crash()`:
 If the engine is correct under this model, it is correct on ext4, XFS, APFS
 and NTFS, which all give at least these guarantees.
 
+## Fuzzing
+
+`fuzz/` holds cargo-fuzz targets for the code that reads database files: the
+log (raw bytes, and fragments with correct checksums), write batch records,
+MANIFEST recovery, table blocks and whole tables. They need a nightly
+compiler and Linux, so `.github/workflows/fuzz.yml` runs them, three minutes
+each, when the engine changes and weekly. To run one by hand:
+
+```sh
+cargo +nightly fuzz run table
+```
+
 ## Failing disks
 
 `MemFs::inject` makes one operation, or that one and all after it, fail: as an
