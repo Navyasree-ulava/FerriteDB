@@ -75,6 +75,7 @@ run() { # value_size workload engine [extra flags...]
     case $workload in
         overwrite) extra=(--settle --interval-ms 100) ;;
         readrandom) if (( ops > 100000 )); then ops=100000; fi; extra=(--settle) ;;
+        read-while-writing) extra=(--settle --interval-ms 100) ;;
         ycsb-a) if (( ops > 200000 )); then ops=200000; fi; extra=(--settle) ;;
         scan) ops=2000; extra=(--settle --scan-len 20) ;;
     esac

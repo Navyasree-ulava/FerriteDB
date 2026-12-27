@@ -56,6 +56,7 @@ dependency upgrades.
 | `ycsb-d` | yes | 95% read, 5% insert | latest |
 | `ycsb-e` | yes | 95% scan (length 1..`scan_len`), 5% insert | Zipfian start |
 | `ycsb-f` | yes | 50% read, 50% read-modify-write | Zipfian |
+| `read-while-writing` | yes | 80% update, 20% read | uniform |
 
 Preloading uses each engine's fastest bulk path (big batches, no per-write
 sync) and ends durable; it is timed separately and not part of throughput.

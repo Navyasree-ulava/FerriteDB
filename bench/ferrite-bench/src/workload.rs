@@ -36,6 +36,9 @@ pub enum Workload {
     YcsbE,
     /// YCSB F: 50% read, 50% read-modify-write, Zipfian keys.
     YcsbF,
+    /// 80% overwrite, 20% read, uniform keys: reads while compaction is
+    /// behind. Not a YCSB or db_bench workload.
+    ReadWhileWriting,
 }
 
 impl Workload {
@@ -277,6 +280,8 @@ impl OpGenerator {
             Workload::YcsbE => Op::Write(self.insert_key()),
             Workload::YcsbF if roll < 50 => Op::Read(self.zipf_key()),
             Workload::YcsbF => Op::ReadModifyWrite(self.zipf_key()),
+            Workload::ReadWhileWriting if roll < 20 => Op::Read(self.uniform_key()),
+            Workload::ReadWhileWriting => Op::Write(self.uniform_key()),
         }
     }
 }

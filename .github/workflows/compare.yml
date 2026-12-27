@@ -39,7 +39,8 @@ jobs:
           MEMORY_MAX: ${{ contains(github.ref_name, 'triggers') && '2G' || '1G' }}
           REPS: 5
           CONFIG_SET: ${{ contains(github.ref_name, 'triggers') && 'triggers' || 'compare' }}
-          WORKLOADS: ${{ contains(github.ref_name, 'triggers') && 'fillrandom overwrite ycsb-a' || 'fillrandom overwrite readrandom scan' }}
+          # "reads" in the name as well: only reads during a heavy write load.
+          WORKLOADS: ${{ contains(github.ref_name, 'reads') && 'read-while-writing' || contains(github.ref_name, 'triggers') && 'fillrandom overwrite ycsb-a' || 'fillrandom overwrite readrandom scan' }}
         run: |
           set -o pipefail
           bench/run-compare.sh ci-results/compare-${{ matrix.value }}.jsonl 2>&1 \
