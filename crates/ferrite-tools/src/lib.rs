@@ -19,7 +19,7 @@ use ferrite_wal::{LogReader, RecoveryMode};
 /// Bytes of a key or value shown before it is cut short.
 const SHOWN: usize = 64;
 
-/// Quotes and escapes `bytes`, cutting off what is past [`SHOWN`].
+/// Quotes and escapes `bytes`, cutting off what is past 64 bytes.
 pub fn quote(bytes: &[u8]) -> String {
     let head = &bytes[..bytes.len().min(SHOWN)];
     let mut out = format!("\"{}\"", head.escape_ascii());
