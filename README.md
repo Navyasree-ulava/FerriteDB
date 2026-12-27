@@ -109,6 +109,19 @@ cargo run -p ferrite-tools -- sst-dump path/to/db/000009.sst
 
 The file numbers differ from database to database.
 
+## Repairing a database
+
+If a database no longer opens, copy what can be read into a new one:
+
+```sh
+cargo run -p ferrite-tools -- repair path/to/db path/to/new-db
+```
+
+The damaged files are left as they are. Anything that could not be read is
+listed, and if the command fails partway the new directory is incomplete. A
+repaired database can bring back a key that was deleted shortly before the
+damage. The new database needs its own disk space.
+
 ## Building
 
 Requires stable Rust (pinned in `rust-toolchain.toml`). On Windows the MSVC

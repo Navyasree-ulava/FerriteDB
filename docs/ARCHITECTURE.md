@@ -324,6 +324,25 @@ The durability contract every step relies on is spelled out in
 file name only after `sync_dir` on its directory. `MemFs` simulates a power
 loss under exactly those rules, which is how recovery is tested.
 
+### Repair
+
+`repair` (and `ferrite-tools repair`) salvages a database that no longer
+opens, for example after its MANIFEST was lost. It writes a **new** database
+and leaves the damaged one as it is.
+
+It does not rebuild a MANIFEST over the old tables. L0 is searched newest file
+first, and without the old MANIFEST a file's level is unknown: a compaction
+output has a higher number than a table holding newer data, so listing every
+table in L0 could return old values. Instead all tables and logs are merged by
+internal key, the highest sequence number of each user key wins, and live
+values are written through the normal write path. Logs are read whether or not
+they were already flushed, which is safe for the same reason.
+
+Limits: a deletion that compaction had already dropped cannot be known, so an
+obsolete table still on disk can bring its key back; the values are stored as
+the new database's options say, not as the old files held them; and every
+table is open at once, with its index in memory.
+
 ## Concurrency model
 
 | Component | Readers | Writers |
