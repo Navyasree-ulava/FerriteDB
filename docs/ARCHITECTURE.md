@@ -160,11 +160,11 @@ bounds memory.
 writing its group, the leader makes room, as in LevelDB:
 
 1. If a background error is set, the group fails.
-2. If L0 has `level0_slowdown_writes_trigger` files (default 8), the leader
+2. If L0 has `level0_slowdown_writes_trigger` files (default 20), the leader
    sleeps 1 ms, at most once per group and without the state lock.
 3. If the memtable has room, the group proceeds, whatever the size of L0.
 4. If `max_write_buffer_number` memtables exist, or L0 has
-   `level0_stop_writes_trigger` files (default 12), the leader waits for a
+   `level0_stop_writes_trigger` files (default 36), the leader waits for a
    flush or compaction to finish and starts over.
 5. Otherwise it switches the memtable.
 

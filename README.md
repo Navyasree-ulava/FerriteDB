@@ -4,8 +4,8 @@ An embedded key-value storage engine written from scratch in Rust: an
 LSM-tree with its own write-ahead log, memtable, SSTable format, compaction
 and MVCC. No existing database engine is used internally.
 
-> **Status: Phases 0-4 of [the roadmap](docs/ROADMAP.md) are complete and
-> Phase 5 (optimization) is in progress. Not ready for production use.**
+> **Status: Phases 0-5 of [the roadmap](docs/ROADMAP.md) are complete and
+> Phase 6 (hardening) is next. Not ready for production use.**
 
 What works, with tests:
 
@@ -65,8 +65,11 @@ FerriteDB is slower.
 
 The write figure at default settings was 0.5-0.7 with a 1 GiB memory limit and
 0.4-0.6 with 2 GiB
-([second run](bench-results/2026-12-25-linux-ci-stall-thresholds.md)). Part of
-it is that FerriteDB stalls writers sooner than RocksDB does.
+([second run](bench-results/2026-12-25-linux-ci-stall-thresholds.md)). Those
+runs, and the table above, used the older stall thresholds, which slowed writers
+sooner than RocksDB does. The defaults are now RocksDB's (20 and 36 files in
+L0), which gave 0.6-0.7 in the second run, and reads held up
+([measurement](bench-results/2026-12-27-linux-ci-stall-reads.md)).
 
 The roadmap's goals of beating RocksDB on large-value writes and on write tail
 latency are **not met**. Virtual machines are noisy, some 16 KiB RocksDB runs

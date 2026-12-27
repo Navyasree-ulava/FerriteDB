@@ -88,7 +88,11 @@ slowdown when unused; transactions cost about 15% on YCSB F
 - Optimistic transactions (snapshot read, validate at commit)
 - Tests: snapshot isolation properties under concurrency
 
-## Phase 5: optimization (each change benchmarked against its baseline)
+## Phase 5: optimization (each change benchmarked against its baseline) ✅
+
+Closed with T2 not met and T3 not claimed. The last change raised the default
+write stall thresholds from 8/12 to 20/36 files in L0: faster writes, and reads
+held up ([results](../bench-results/2026-12-27-linux-ci-stall-reads.md)).
 
 - Profile-driven allocation and CPU work (flamegraphs committed with results)
 - Hardware CRC32C (reads 14% faster); LZ4 block compression, off by default

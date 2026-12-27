@@ -15,6 +15,9 @@ says what goes wrong today, what to measure first, and what to change.
 
 ## 1. How stalls work today
 
+The defaults shown here were 8 and 12 when this was written; they have been 20
+and 36 since 2026-12-27 ([why](../bench-results/2026-12-27-linux-ci-stall-reads.md)).
+
 All of it is in `DbInner::make_room` (`crates/ferrite-lsm/src/db.rs`), which a
 group-commit leader calls before writing its group, while holding `log`:
 
