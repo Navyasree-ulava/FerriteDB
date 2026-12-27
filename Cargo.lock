@@ -638,6 +638,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-tools"
+version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+ "ferrite-lsm",
+ "ferrite-sstable",
+ "ferrite-wal",
+ "ferritedb",
+ "tempfile",
+]
+
+[[package]]
 name = "ferrite-wal"
 version = "0.1.0"
 dependencies = [

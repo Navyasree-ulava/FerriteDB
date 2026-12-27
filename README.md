@@ -5,7 +5,7 @@ LSM-tree with its own write-ahead log, memtable, SSTable format, compaction
 and MVCC. No existing database engine is used internally.
 
 > **Status: Phases 0-5 of [the roadmap](docs/ROADMAP.md) are complete and
-> Phase 6 (hardening) is next. Not ready for production use.**
+> Phase 6 (hardening) is in progress. Not ready for production use.**
 
 What works, with tests:
 
@@ -89,12 +89,25 @@ quoting any of this. Every result, including the experiments that failed, is in
 | `crates/ferrite-cache` | sharded S3-FIFO block cache |
 | `crates/ferrite-lsm` | versions, manifest, flush, compaction, read path |
 | `crates/ferritedb` | public API (`Db`, `Options`, `WriteBatch`, `Snapshot`, `Transaction`) |
+| `crates/ferrite-tools` | command line viewer for log, MANIFEST and table files |
 | `bench/ferrite-bench` | reproducible comparison harness (RocksDB, redb, sled, ...) |
 
 Design notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Testing (fault injection, crash loop, Miri, Loom):
 [docs/TESTING.md](docs/TESTING.md).
 Benchmark methodology: [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
+
+## Looking inside the files
+
+With the database closed:
+
+```sh
+cargo run -p ferrite-tools -- wal-dump path/to/db/000007.log
+cargo run -p ferrite-tools -- manifest-dump path/to/db/MANIFEST-000005
+cargo run -p ferrite-tools -- sst-dump path/to/db/000009.sst
+```
+
+The file numbers differ from database to database.
 
 ## Building
 
