@@ -110,8 +110,10 @@ slowdown when unused; transactions cost about 15% on YCSB F
   backlog is limited by compaction throughput. Parallel compaction was also
   built, measured and dropped (no gain). T3 is not claimed
   ([design and outcome](WRITE-LATENCY.md))
-- Partitioned index and filters for large tables
-- Linux: direct I/O and io_uring for compaction and WAL, behind options
+- Partitioned index and filters for large tables. **Not done**, dropped when the
+  phase was closed
+- Linux direct I/O and io_uring for compaction and WAL. **Not done**, dropped when
+  the phase was closed
 
 ## Phase 6: hardening
 
