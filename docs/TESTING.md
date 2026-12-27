@@ -29,6 +29,16 @@ purpose. After `crash()`:
 If the engine is correct under this model, it is correct on ext4, XFS, APFS
 and NTFS, which all give at least these guarantees.
 
+## Failing disks
+
+`MemFs::inject` makes one operation, or that one and all after it, fail: as an
+I/O error, a full disk, or an append that writes half its data.
+`crates/ferritedb/tests/faults.rs` does this at every operation of a workload
+that flushes and compacts, then closes the database or cuts the power, reopens
+it and compares it with the acknowledged writes. It found that a half-written
+MANIFEST record could be followed by another, leaving a database that would not
+open (fixed in `VersionSet::log_and_apply`).
+
 ## Running
 
 ```sh

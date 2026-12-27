@@ -86,7 +86,7 @@
 //! Status: Phases 0 to 4 are done (snapshots and optimistic transactions
 //! included), and Phase 5 is in progress. See `docs/ROADMAP.md`.
 
-pub use ferrite_core::fs::{CrashMode, FileSystem, MemFs, StdFs};
+pub use ferrite_core::fs::{CrashMode, Fault, FaultKind, FileSystem, MemFs, StdFs};
 pub use ferrite_core::{Error, Result};
 pub use ferrite_lsm::{
     BatchEntry, CompressionType, Db, DbIterator, Durability, LevelStats, Options, RecoveryMode,

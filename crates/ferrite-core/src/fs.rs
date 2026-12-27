@@ -285,6 +285,32 @@ pub enum CrashMode {
     },
 }
 
+/// What an injected fault does to the operation it hits. See [`MemFs::inject`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind {
+    /// The operation fails and changes nothing.
+    Io,
+    /// The disk is full. An append writes nothing.
+    NoSpace,
+    /// An append writes the first half of its data and then fails; any other
+    /// operation fails and changes nothing.
+    ShortWrite,
+}
+
+/// A failure for [`MemFs`] to produce.
+///
+/// The operations counted are the ones that change the file system: creating,
+/// appending to, syncing, renaming and removing files, and `sync_dir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fault {
+    /// Number of operations that succeed before the first failure.
+    pub after: u64,
+    /// How the operation fails.
+    pub kind: FaultKind,
+    /// Whether every later operation fails too, or only the one.
+    pub persistent: bool,
+}
+
 type InodeId = u64;
 
 #[derive(Debug, Default)]
@@ -310,9 +336,26 @@ struct MemState {
     generation: u64,
     /// Paths currently locked via `lock_file`.
     locks: HashSet<PathBuf>,
+    /// The fault to produce, if any.
+    fault: Option<Fault>,
+    /// Changing operations attempted since the last `inject`.
+    operations: u64,
 }
 
 impl MemState {
+    /// Counts one changing operation and says how it is to fail, if at all.
+    fn next_fault(&mut self) -> Option<FaultKind> {
+        let n = self.operations;
+        self.operations += 1;
+        let fault = self.fault?;
+        let hit = n == fault.after || (fault.persistent && n > fault.after);
+        hit.then_some(fault.kind)
+    }
+
+    fn admit(&mut self) -> Result<()> {
+        self.next_fault().map_or(Ok(()), |kind| Err(injected(kind)))
+    }
+
     fn split(path: &Path) -> Result<(PathBuf, String)> {
         let name = path
             .file_name()
@@ -366,6 +409,18 @@ fn not_found(path: &Path) -> Error {
     io::Error::new(io::ErrorKind::NotFound, path.display().to_string()).into()
 }
 
+fn injected(kind: FaultKind) -> Error {
+    match kind {
+        FaultKind::NoSpace => {
+            io::Error::new(io::ErrorKind::StorageFull, "injected disk full").into()
+        }
+        FaultKind::Io => io::Error::other("injected I/O error").into(),
+        FaultKind::ShortWrite => {
+            io::Error::new(io::ErrorKind::WriteZero, "injected short write").into()
+        }
+    }
+}
+
 fn stale_handle() -> Error {
     io::Error::other("file handle invalidated by simulated crash").into()
 }
@@ -386,6 +441,20 @@ impl MemFs {
         // A panic while holding the lock cannot leave MemState half-updated in
         // a way that matters for tests, so ignore poisoning.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Makes operations fail as `fault` says, counting from now. `None`
+    /// repairs the file system. Either way the count restarts at zero.
+    pub fn inject(&self, fault: Option<Fault>) {
+        let mut st = self.lock();
+        st.fault = fault;
+        st.operations = 0;
+    }
+
+    /// Changing operations attempted since the last [`inject`](Self::inject),
+    /// or since creation. Failed ones count.
+    pub fn operations(&self) -> u64 {
+        self.lock().operations
     }
 
     /// Simulates a power failure: unsynced data and directory changes that
@@ -457,8 +526,16 @@ struct MemWritableFile(MemHandle);
 impl WritableFile for MemWritableFile {
     fn append(&mut self, data: &[u8]) -> Result<()> {
         let id = self.0.inode;
-        self.0
-            .with(|st| st.inode_mut(id).data.extend_from_slice(data))
+        self.0.with(|st| {
+            let fault = st.next_fault();
+            let len = match fault {
+                None => data.len(),
+                Some(FaultKind::ShortWrite) => data.len() / 2,
+                Some(_) => 0,
+            };
+            st.inode_mut(id).data.extend_from_slice(&data[..len]);
+            fault.map_or(Ok(()), |kind| Err(injected(kind)))
+        })?
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -468,9 +545,11 @@ impl WritableFile for MemWritableFile {
     fn sync(&mut self) -> Result<()> {
         let id = self.0.inode;
         self.0.with(|st| {
+            st.admit()?;
             let inode = st.inode_mut(id);
             inode.synced_len = inode.data.len();
-        })
+            Ok(())
+        })?
     }
 }
 
@@ -534,6 +613,7 @@ impl FileSystem for MemFs {
         let mut st = self.lock();
         let (parent, name) = MemState::split(path)?;
         let id = st.next_inode;
+        st.admit()?;
         st.dir_mut(&parent)?.live.insert(name, id);
         st.next_inode += 1;
         st.inodes.insert(id, Inode::default());
@@ -590,6 +670,7 @@ impl FileSystem for MemFs {
         let (from_dir, from_name) = MemState::split(from)?;
         let (to_dir, to_name) = MemState::split(to)?;
         st.dir_mut(&to_dir)?; // validate the target directory before mutating
+        st.admit()?;
         let id = st
             .dir_mut(&from_dir)?
             .live
@@ -602,6 +683,7 @@ impl FileSystem for MemFs {
     fn remove_file(&self, path: &Path) -> Result<()> {
         let mut st = self.lock();
         let (parent, name) = MemState::split(path)?;
+        st.admit()?;
         st.dir_mut(&parent)?
             .live
             .remove(&name)
@@ -611,6 +693,7 @@ impl FileSystem for MemFs {
 
     fn sync_dir(&self, path: &Path) -> Result<()> {
         let mut st = self.lock();
+        st.admit()?;
         let dir = st.dir_mut(path)?;
         dir.durable = dir.live.clone();
         Ok(())
@@ -720,6 +803,41 @@ mod tests {
     #[test]
     fn mem_fs_contract() {
         exercise(&MemFs::new(), Path::new("/db"));
+    }
+
+    #[test]
+    fn injected_faults_hit_the_chosen_operation() {
+        let fs = MemFs::new();
+        let root = Path::new("/db");
+        fs.create_dir_all(root).unwrap();
+        let path = root.join("f");
+        fs.inject(Some(Fault {
+            after: 2,
+            kind: FaultKind::ShortWrite,
+            persistent: false,
+        }));
+        let mut w = fs.create(&path).unwrap();
+        w.append(b"ab").unwrap();
+        assert!(w.append(b"cdef").is_err(), "the third operation fails");
+        w.append(b"g").unwrap();
+        assert_eq!(read_all(&fs, &path), b"abcdg");
+        assert_eq!(fs.operations(), 4);
+
+        fs.inject(Some(Fault {
+            after: 0,
+            kind: FaultKind::NoSpace,
+            persistent: true,
+        }));
+        assert!(w.append(b"h").is_err());
+        assert!(w.sync().is_err());
+        assert!(fs.sync_dir(root).is_err());
+        assert!(fs.create(&root.join("g")).is_err());
+        assert!(fs.rename(&path, &root.join("g")).is_err());
+        assert!(fs.remove_file(&path).is_err());
+        assert_eq!(read_all(&fs, &path), b"abcdg", "nothing changed");
+
+        fs.inject(None);
+        w.sync().unwrap();
     }
 
     #[test]

@@ -306,6 +306,11 @@ file clears the bit. The MANIFEST in use still contains the older records, so
 an older build can open the database only after this build has opened it once
 more and written a fresh MANIFEST.
 
+A failed append or sync of the MANIFEST is final until the database is
+reopened. The record may be half written, and another one after it would make
+the MANIFEST unreadable, or it may be whole, and the next open then applies an
+edit whose files must not have been deleted.
+
 Recovery on open:
 
 1. Read `CURRENT`, replay the MANIFEST into a `Version`.

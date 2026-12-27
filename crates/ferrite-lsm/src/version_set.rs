@@ -196,6 +196,9 @@ pub struct VersionSet {
     features: u64,
     manifest: LogWriter,
     manifest_number: u64,
+    /// The first failure to append to or sync the MANIFEST. It is final: see
+    /// [`log_and_apply`](Self::log_and_apply).
+    manifest_error: Option<Error>,
 }
 
 impl VersionSet {
@@ -307,6 +310,7 @@ impl VersionSet {
             features,
             manifest,
             manifest_number,
+            manifest_error: None,
         })
     }
 
@@ -316,7 +320,16 @@ impl VersionSet {
     /// bit, so both become durable in the same record. Blob files that the
     /// edit leaves unreferenced are added to its deleted blob files, and an
     /// edit that leaves no blob files at all clears the feature bit.
+    ///
+    /// Once an append or sync of the MANIFEST has failed, every later call
+    /// fails with the same error. The failed record may be half written, so
+    /// that a record after it would make the MANIFEST unreadable, or whole,
+    /// so that the next open applies an edit this process does not have. The
+    /// files it names must not be deleted, and only reopening settles which.
     pub fn log_and_apply(&mut self, mut edit: VersionEdit) -> Result<()> {
+        if let Some(e) = &self.manifest_error {
+            return Err(e.clone());
+        }
         if let Some(n) = edit.log_number {
             debug_assert!(n >= self.log_number, "log number must not go backwards");
         }
@@ -347,8 +360,14 @@ impl VersionSet {
             features &= !FEATURE_BLOB_FILES;
             edit.features = Some(features);
         }
-        self.manifest.add_record(&edit.encode())?;
-        self.manifest.sync()?;
+        let logged = self
+            .manifest
+            .add_record(&edit.encode())
+            .and_then(|()| self.manifest.sync());
+        if let Err(e) = logged {
+            self.manifest_error = Some(e.clone());
+            return Err(e);
+        }
         self.old.retain(|v| v.strong_count() > 0);
         self.old.push(Arc::downgrade(&self.current));
         self.current = Arc::new(next);
@@ -473,7 +492,7 @@ fn set_current(fs: &dyn FileSystem, dir: &Path, manifest_number: u64) -> Result<
 mod tests {
     use super::*;
     use crate::version_edit::legacy;
-    use ferrite_core::fs::{CrashMode, MemFs};
+    use ferrite_core::fs::{CrashMode, Fault, FaultKind, MemFs};
     use ferrite_core::{InternalKey, ValueKind};
 
     fn meta(number: u64) -> FileMetaData {
@@ -531,6 +550,34 @@ mod tests {
         assert_eq!(vs.log_number(), b);
         assert!(vs.manifest_number() > next, "file numbers never reused");
         assert!(vs.live_files().contains(&vs.manifest_number()));
+    }
+
+    #[test]
+    fn a_failed_manifest_write_is_final() {
+        for kind in [FaultKind::Io, FaultKind::ShortWrite] {
+            // The header, the payload and the sync.
+            for after in 0..3 {
+                let (fs, dir) = setup();
+                let mut vs = VersionSet::create(fs.clone(), &dir).unwrap();
+                let a = add_file(&mut vs, 10);
+                fs.inject(Some(Fault {
+                    after,
+                    kind,
+                    persistent: false,
+                }));
+                let drop_a = || VersionEdit {
+                    deleted_files: vec![(0, a)],
+                    ..VersionEdit::default()
+                };
+                assert!(vs.log_and_apply(drop_a()).is_err());
+                // The disk works again, but a record after the failed one
+                // could be unreadable.
+                assert!(vs.log_and_apply(VersionEdit::default()).is_err());
+                drop(vs);
+                VersionSet::recover(fs, &dir)
+                    .unwrap_or_else(|e| panic!("{kind:?} after {after}: {e}"));
+            }
+        }
     }
 
     #[test]
