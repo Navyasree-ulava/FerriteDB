@@ -93,7 +93,11 @@ fn small_write_buffer_flushes_automatically() {
     for i in 0..2000u32 {
         db.put(format!("key{i:05}"), format!("value{i}")).unwrap();
     }
-    assert!(db.num_table_files() > 5, "got {}", db.num_table_files());
+    // Count the bytes flushed, not the files: compaction merges files in the
+    // background, so how many are left depends on timing.
+    db.wait_for_compactions().unwrap();
+    let flushed = db.stats().levels[0].bytes_written;
+    assert!(flushed > 20_000, "flushed only {flushed} bytes");
     for i in (0..2000u32).step_by(37) {
         assert_eq!(
             db.get(format!("key{i:05}")).unwrap(),

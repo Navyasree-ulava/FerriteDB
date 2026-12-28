@@ -54,7 +54,14 @@ jobs:
           }
         shell: bash
       # Release mode catches optimizer-dependent bugs and overflow-check gaps.
-      - run: cargo test --workspace --release
+      - run: |
+          cargo test --workspace --release 2>&1 | tee test.log || {
+            grep -E -A8 'panicked|^error|FAILED|^failures:' test.log | head -60 |
+              sed 's/%/%25/g' | awk 'BEGIN{printf "::error::"} {printf "%s%%0A", $0}'
+            echo
+            exit 1
+          }
+        shell: bash
 
   # Engine crates must build on the declared MSRV. The bench crate is
   # excluded: comparison engines set their own MSRVs.
