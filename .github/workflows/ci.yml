@@ -43,7 +43,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      # Full logs need a sign-in, so a failure is also repeated as an
+      # annotation, which anyone can read.
+      - run: |
+          cargo test --workspace 2>&1 | tee test.log || {
+            grep -E -A8 'panicked|^error|FAILED|^failures:' test.log | head -60 |
+              sed 's/%/%25/g' | awk 'BEGIN{printf "::error::"} {printf "%s%%0A", $0}'
+            echo
+            exit 1
+          }
+        shell: bash
       # Release mode catches optimizer-dependent bugs and overflow-check gaps.
       - run: cargo test --workspace --release
 
