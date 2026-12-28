@@ -4,8 +4,8 @@ An embedded key-value storage engine written from scratch in Rust: an
 LSM-tree with its own write-ahead log, memtable, SSTable format, compaction
 and MVCC. No existing database engine is used internally.
 
-> **Status: Phases 0-5 of [the roadmap](docs/ROADMAP.md) are complete and
-> Phase 6 (hardening) is in progress. Not ready for production use.**
+> **Status: Phases 0-6 of [the roadmap](docs/ROADMAP.md) are complete. Not
+> ready for production use.**
 
 What works, with tests:
 
@@ -48,6 +48,13 @@ txn.commit()?;
 
 Isolation is snapshot isolation: only keys that are written or read with
 `get_for_update` are checked for conflicts, so plain reads allow write skew.
+
+Two complete programs are in `crates/ferritedb/examples`:
+
+```sh
+cargo run -p ferritedb --example students   # add, look up, list and remove
+cargo run -p ferritedb --example bank       # transactions from several threads
+```
 
 ## Performance
 

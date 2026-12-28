@@ -119,12 +119,18 @@ held up ([results](../bench-results/2026-12-27-linux-ci-stall-reads.md)).
 - Linux direct I/O and io_uring for compaction and WAL. **Not done**, dropped when
   the phase was closed
 
-## Phase 6: hardening
+## Phase 6: hardening ✅
 
 - cargo-fuzz targets for WAL, SSTable and MANIFEST parsers
 - Fault injection in `MemFs` (failed syncs, short writes, ENOSPC)
 - `ferrite-tools`: sst-dump, wal-dump, manifest-dump, repair
 - Full API documentation and examples
+
+The fault tests found one real bug, fixed in this phase: a failed MANIFEST
+write could be followed by another record, leaving a database that would not
+open. Repair writes a new database instead of rebuilding the MANIFEST in
+place (see `ARCHITECTURE.md`). Fuzzing has only run for a few minutes per
+target at a time, in CI.
 
 ## Phase 7: SQL foundation
 
